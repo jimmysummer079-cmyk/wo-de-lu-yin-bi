@@ -1,0 +1,11 @@
+{
+  "modelVersion": "5.0.0",
+  "name": "ideashell-harmony-mvp",
+  "version": "1.0.0",
+  "description": "Minimal HarmonyOS recording and summary MVP",
+  "main": "",
+  "author": "",
+  "license": "UNLICENSED",
+  "dependencies": {},
+  "devDependencies": { "@ohos/hypium": "1.0.21" }
+}

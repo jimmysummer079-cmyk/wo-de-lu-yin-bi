@@ -1,0 +1,10 @@
+{
+  "string": [
+    { "name": "app_name", "value": "录音纪要" },
+    { "name": "module_desc", "value": "录音与模型总结" },
+    { "name": "ability_desc", "value": "录音纪要入口" },
+    { "name": "ability_label", "value": "录音纪要" },
+    { "name": "microphone_reason", "value": "用于录制语音并保存为本地录音" },
+    { "name": "internet_reason", "value": "用于把转写文本发送到你配置的模型接口" }
+  ]
+}

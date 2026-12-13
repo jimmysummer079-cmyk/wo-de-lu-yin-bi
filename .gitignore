@@ -1,0 +1,16 @@
+oh_modules/
+node_modules/
+.hvigor/
+.idea/
+build/
+local.properties
+*.log
+*.hap
+*.app
+*.p12
+*.p7b
+*.cer
+*.keystore
+.env
+.env.*
+.DS_Store
