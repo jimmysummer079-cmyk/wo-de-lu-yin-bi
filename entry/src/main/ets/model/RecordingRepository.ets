@@ -8,6 +8,7 @@ import { normalizeNoteFields } from '../common/SummaryProtocol';
 import { quickNoteTitle } from '../common/NoteExport';
 import { TranscriptSegment } from '../common/Transcript';
 import { atomicWriteText, readTextWithRecovery } from './SafeFile';
+import { normalizeMarkers } from '../common/Playback';
 
 export class RecordingItem implements OrganizableNote {
   id: string = '';
@@ -28,6 +29,8 @@ export class RecordingItem implements OrganizableNote {
   source: string = 'audio';
   // 分段转写（时间/说话人/修正标记）；旧记录无此字段，list 时补空数组。
   segments: TranscriptSegment[] = [];
+  // 录音关键点标记（累计时长毫秒）；旧记录无此字段，list 时补空数组。
+  markersMs: number[] = [];
 }
 
 const FORMAT: PcmFormat = { sampleRate: 16000, channels: 1, bitsPerSample: 16 };
@@ -42,10 +45,11 @@ export class RecordingRepository {
     return this.root;
   }
 
-  async save(pcm: Uint8Array, durationMs: number): Promise<RecordingItem> {
+  async save(pcm: Uint8Array, durationMs: number, markersMs: number[] = []): Promise<RecordingItem> {
     const id = util.generateRandomUUID();
     const item = new RecordingItem();
     item.id = id; item.title = '新录音'; item.createdAt = new Date().toISOString(); item.durationMs = durationMs;
+    item.markersMs = normalizeMarkers(markersMs, durationMs);
     const directory = `${this.root}/${id}`;
     await fs.mkdir(directory);
     const file = await fs.open(`${directory}/audio.wav`, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY);
@@ -93,6 +97,7 @@ export class RecordingRepository {
           if (!item.source) {
             item.source = 'audio';
           }
+          item.markersMs = normalizeMarkers(item.markersMs, item.durationMs);
           items.push(item);
         } catch (error) {
           continue;
@@ -251,6 +256,20 @@ export class RecordingRepository {
 
   async update(item: RecordingItem): Promise<void> {
     await this.writeItem(item);
+  }
+
+  // 删除整条笔记：录音、转写、纪要、任务记录一并删，不可恢复。
+  // id 只接受仓储生成的单段目录名，拒绝路径穿越。
+  async delete(id: string): Promise<void> {
+    if (id.length === 0 || id.includes('/') || id.includes('\\') || id === '.' || id === '..') {
+      throw new Error('笔记标识不合法');
+    }
+    const directory = `${this.root}/${id}`;
+    const names = await fs.listFile(directory).catch((): string[] => []);
+    for (let index = 0; index < names.length; index++) {
+      await fs.unlink(`${directory}/${names[index]}`).catch(() => undefined);
+    }
+    await fs.rmdir(directory);
   }
 
   private async writeItem(item: RecordingItem): Promise<void> {

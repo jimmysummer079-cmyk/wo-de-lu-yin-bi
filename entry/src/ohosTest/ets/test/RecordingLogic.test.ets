@@ -8,6 +8,7 @@ import { classifyTranscribeError, mergeSegments, mergeTranscripts, newTask, reco
 import { activeSegmentIndex, applyHotwords, buildChapters, editSegmentText, formatTimestamp, parseHotwords, renameSpeaker, segmentsFromText, segmentsToText } from '../../../main/ets/common/Transcript';
 import { readTranscriptResult } from '../../../main/ets/common/SummaryProtocol';
 import { buildMarkdown, buildPlainText, exportFileName, quickNoteTitle } from '../../../main/ets/common/NoteExport';
+import { accumulatedElapsedMs, addMarker, clampSeek, nextSpeed, normalizeMarkers } from '../../../main/ets/common/Playback';
 import { BackupEntry, Sha256, buildManifest, isExcludedFromBackup, quarantineName, sha256Hex, verifyManifest } from '../../../main/ets/common/DataSafety';
 
 export default function recordingLogicTest() {
@@ -298,6 +299,17 @@ export default function recordingLogicTest() {
       expect(result.ok).assertFalse();
       expect(result.problems[0].includes('损坏')).assertTrue();
       expect(verifyManifest(manifest, []).problems[0].includes('缺失')).assertTrue();
+    });
+    it('playbackMarkersSpeedAndSeek', 0, () => {
+      expect(normalizeMarkers([5000, 1000, 1500, -1, 99999], 10000)).assertDeepEquals([1000, 5000]);
+      expect(normalizeMarkers(undefined, 10000)).assertDeepEquals([]);
+      expect(addMarker([1000], 3000, 10000)).assertDeepEquals([1000, 3000]);
+      expect(nextSpeed(1)).assertEqual(1.25);
+      expect(nextSpeed(2)).assertEqual(0.75);
+      expect(clampSeek(-5, 10000)).assertEqual(0);
+      expect(clampSeek(20000, 10000)).assertEqual(10000);
+      expect(accumulatedElapsedMs(5000, 1000, 4000, false)).assertEqual(8000);
+      expect(accumulatedElapsedMs(5000, 1000, 4000, true)).assertEqual(5000);
     });
   });
 }

@@ -12,6 +12,11 @@ import { PRIVACY_TEXT } from '../common/DataSafety';
 import { TASK_DONE, TASK_FAILED, TASK_QUEUED, TranscriptionTask, taskStatusLabel } from '../common/TranscriptionTask';
 import { TranscriptSegment, segmentsFromText } from '../common/Transcript';
 import { TranscriptView } from './TranscriptView';
+import { AudioPlayer } from '../model/AudioPlayer';
+import { formatTimestamp } from '../common/Transcript';
+import { nextSpeed, speedLabel } from '../common/Playback';
+import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
+import { wantAgent } from '@kit.AbilityKit';
 
 const PERMISSIONS: Permissions[] = ['ohos.permission.MICROPHONE'];
 
@@ -19,6 +24,15 @@ const PERMISSIONS: Permissions[] = ['ohos.permission.MICROPHONE'];
 @Component
 struct Index {
   @State recording: boolean = false;
+  @State recordingPaused: boolean = false;
+  @State recordingElapsedMs: number = 0;
+  @State recordingMarkers: number = 0;
+  @State playingId: string = '';
+  @State loadedId: string = '';
+  @State playPositionMs: number = 0;
+  @State playDurationMs: number = 0;
+  @State playSpeed: number = 1;
+  @State confirmDelete: boolean = false;
   @State status: string = '准备录音';
   @State endpoint: string = '';
   @State model: string = '';
@@ -56,6 +70,8 @@ struct Index {
   private client?: SummaryClient;
   private queue?: TranscriptionQueue;
   private backup?: BackupManager;
+  private player = new AudioPlayer();
+  private recordTimer: number = -1;
 
   aboutToAppear(): void {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -102,8 +118,24 @@ struct Index {
           .width(96).height(96).borderRadius(48).fontSize(34)
           .backgroundColor(this.recording ? '#B3402A' : '#355C4A').fontColor(Color.White)
           .onClick(() => this.toggle())
-        Text(this.recording ? '正在录音，点按停止并保存' : '点按开始录音')
+        Text(this.recording ?
+          `${this.recordingPaused ? '已暂停' : '正在录音'} ${formatTimestamp(this.recordingElapsedMs)}` +
+            (this.recordingMarkers > 0 ? ` · 标记 ${this.recordingMarkers}` : '') :
+          '点按开始录音')
           .fontSize(13).fontColor('#8A7B6B')
+        if (this.recording) {
+          Row({ space: 12 }) {
+            Button(this.recordingPaused ? '继续' : '暂停')
+              .layoutWeight(1).height(44).backgroundColor('#FFFFFF').fontColor('#355C4A')
+              .onClick(() => this.togglePause())
+            Button('标记')
+              .layoutWeight(1).height(44).backgroundColor('#FFFFFF').fontColor('#355C4A')
+              .onClick(() => this.markRecording())
+            Button('停止保存')
+              .layoutWeight(1).height(44).backgroundColor('#B3402A').fontColor(Color.White)
+              .onClick(() => this.toggle())
+          }.width('100%')
+        }
       }.width('100%').alignItems(HorizontalAlign.Center).padding(8)
       Row({ space: 12 }) {
         Button('导入录音')
@@ -175,6 +207,7 @@ struct Index {
           .fontSize(15).fontColor('#8A7B6B').width('100%').padding(16)
       }
       ForEach(this.visibleItems(), (item: RecordingItem) => {
+        Row({ space: 10 }) {
         Column({ space: 6 }) {
           Text(cardTitle(item)).fontSize(18).fontWeight(FontWeight.Medium).fontColor('#241C16').maxLines(1)
           Text(cardGist(item)).fontSize(14).fontColor('#6B6258').maxLines(2)
@@ -184,8 +217,15 @@ struct Index {
           }
           Text(noteMeta(item) + this.folderSuffix(item) + this.todoSuffix(item) + this.taskSuffix(item.id))
             .fontSize(12).fontColor('#A89886')
-        }.alignItems(HorizontalAlign.Start).width('100%').padding(16)
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1).padding(16)
           .backgroundColor('#FFFFFF').borderRadius(16).onClick(() => this.open(item))
+        if (item.source !== 'text') {
+          Button(this.playingId === item.id ? '⏸' : '▶')
+            .width(48).height(48).borderRadius(24).fontSize(18)
+            .backgroundColor('#355C4A').fontColor(Color.White)
+            .onClick(() => this.toggleListPlay(item))
+        }
+        }.width('100%').alignItems(VerticalAlign.Center)
       }, (item: RecordingItem) => item.id)
     }.width('100%')
   }
@@ -196,6 +236,9 @@ struct Index {
       Text(this.selected!.title).fontSize(24).fontWeight(FontWeight.Bold).fontColor('#241C16').width('100%')
       Text(this.gist.length > 0 ? this.gist : '还没有提炼观点')
         .fontSize(16).fontColor('#355C4A').width('100%').padding(14).backgroundColor('#E7F0EA').borderRadius(14)
+      if (this.selected!.source !== 'text') {
+        this.playerBar()
+      }
       if (this.sections.length > 0) {
         ForEach(this.sections, (section: NoteSection) => {
           Column({ space: 6 }) {
@@ -289,6 +332,9 @@ struct Index {
           .layoutWeight(1).height(44).backgroundColor('#FFFFFF').fontColor('#355C4A')
           .onClick(() => this.shareCurrent())
       }.width('100%')
+      Button(this.confirmDelete ? '确认删除（录音与纪要一并删除，不可恢复）' : '删除这条笔记')
+        .width('100%').height(44).backgroundColor('#FFFFFF').fontColor('#B04A3A')
+        .onClick(() => this.deleteSelected())
       Text(this.showTranscript ? '收起转写' : '查看转写（点句跳播、可修正）')
         .fontSize(13).fontColor('#6B6258').onClick(() => this.showTranscript = !this.showTranscript)
       if (this.showTranscript) {
@@ -336,17 +382,27 @@ struct Index {
     try {
       if (!this.recording) {
         await this.permit();
+        await this.stopPlayback();
         await this.recorder.start();
         this.recording = true;
-        this.status = '正在录音';
+        this.recordingPaused = false;
+        this.recordingElapsedMs = 0;
+        this.recordingMarkers = 0;
+        this.startRecordTimer();
+        const background = await this.startBackgroundRecording();
+        this.status = background ? '正在录音（已申请后台录音，切到后台可继续）' : '正在录音（请保持应用在前台）';
       } else {
         const capture = await this.recorder.stop();
-        const item = await this.repository!.save(capture.pcm, capture.durationMs);
+        this.stopRecordTimer();
+        await this.stopBackgroundRecording();
+        const item = await this.repository!.save(capture.pcm, capture.durationMs, capture.markersMs);
         this.items = await this.repository!.list();
         this.showNote(item);
         await this.enqueueTranscription(item.id);
         this.recording = false;
-        this.status = '录音已保存';
+        this.recordingPaused = false;
+        this.status = capture.markersMs.length > 0 ?
+          `录音已保存，${capture.markersMs.length} 个标记点` : '录音已保存';
       }
     } catch (error) {
       this.status = errorMessage(error);
@@ -405,6 +461,208 @@ struct Index {
       await this.repository!.update(current);
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       await shareNote(context, current);
+    } catch (error) {
+      this.status = errorMessage(error);
+    }
+  }
+
+  @Builder
+  playerBar() {
+    Column({ space: 8 }) {
+      Row({ space: 12 }) {
+        Button(this.playingId === this.selected!.id ? '⏸ 暂停' : '▶ 播放')
+          .height(44).backgroundColor('#355C4A').fontColor(Color.White)
+          .onClick(() => this.toggleDetailPlay())
+        Text(`${formatTimestamp(this.playingId === this.selected!.id || this.playPositionMs > 0 ?
+            this.playPositionMs : 0)} / ${formatTimestamp(this.detailDurationMs())}`)
+          .fontSize(13).fontColor('#6B6258').layoutWeight(1)
+        this.chip(speedLabel(this.playSpeed), false, () => this.cycleSpeed())
+      }.width('100%').alignItems(VerticalAlign.Center)
+      Slider({
+        value: this.detailDurationMs() > 0 ?
+          Math.min(this.playPositionMs, this.detailDurationMs()) : 0,
+        min: 0,
+        max: Math.max(this.detailDurationMs(), 1),
+        step: 1000
+      }).width('100%').onChange((value: number) => this.seekPlayback(value))
+      if (this.selected!.markersMs.length > 0) {
+        Scroll() {
+          Row({ space: 8 }) {
+            Text('标记').fontSize(12).fontColor('#8A7B6B')
+            ForEach(this.selected!.markersMs, (marker: number) => {
+              this.chip(formatTimestamp(marker), false, () => this.seekPlayback(marker, true))
+            }, (marker: number) => `${marker}`)
+          }
+        }.scrollable(ScrollDirection.Horizontal).width('100%')
+      }
+    }.width('100%').padding(14).backgroundColor('#FFFFFF').borderRadius(14)
+  }
+
+  private detailDurationMs(): number {
+    if (this.playDurationMs > 0 && this.player.loadedFilePath() === this.audioPath) {
+      return this.playDurationMs;
+    }
+    return this.selected !== null ? this.selected.durationMs : 0;
+  }
+
+  private async toggleDetailPlay(): Promise<void> {
+    if (this.selected !== null) {
+      await this.togglePlayItem(this.selected, true);
+    }
+  }
+
+  private async toggleListPlay(item: RecordingItem): Promise<void> {
+    await this.togglePlayItem(item, false);
+  }
+
+  private async togglePlayItem(item: RecordingItem, fromDetail: boolean): Promise<void> {
+    try {
+      if (this.playingId === item.id) {
+        await this.player.pause();
+        this.playingId = '';
+        return;
+      }
+      const path = await this.repository!.audioPath(item.id);
+      const resumeAt = this.player.loadedFilePath() === path ? this.playPositionMs : 0;
+      this.player.onPosition = (time: number) => {
+        this.playPositionMs = time;
+        this.playDurationMs = this.player.durationMs();
+      };
+      this.player.onEnded = () => {
+        this.playingId = '';
+        this.playPositionMs = 0;
+      };
+      await this.player.setSpeed(this.playSpeed);
+      await this.player.playFrom(path, resumeAt);
+      this.playingId = item.id;
+      this.loadedId = item.id;
+      this.playDurationMs = this.player.durationMs();
+      if (fromDetail) {
+        this.audioPath = path;
+      }
+    } catch (error) {
+      this.playingId = '';
+      this.status = '播放失败，录音文件可能已损坏';
+    }
+  }
+
+  private async stopPlayback(): Promise<void> {
+    await this.player.release();
+    this.playingId = '';
+    this.loadedId = '';
+    this.playPositionMs = 0;
+    this.playDurationMs = 0;
+  }
+
+  private async seekPlayback(positionMs: number, play: boolean = false): Promise<void> {
+    this.playPositionMs = positionMs;
+    if (this.selected === null) {
+      return;
+    }
+    if (this.loadedId === this.selected.id) {
+      this.player.seek(positionMs);
+      if (play && this.playingId !== this.selected.id) {
+        await this.toggleDetailPlay();
+      }
+    } else if (play) {
+      await this.toggleDetailPlay();
+      this.player.seek(positionMs);
+    }
+  }
+
+  private async cycleSpeed(): Promise<void> {
+    this.playSpeed = nextSpeed(this.playSpeed);
+    await this.player.setSpeed(this.playSpeed).catch(() => undefined);
+  }
+
+  private async togglePause(): Promise<void> {
+    try {
+      if (this.recordingPaused) {
+        await this.recorder.resume();
+        this.recordingPaused = false;
+        this.status = '继续录音';
+      } else {
+        await this.recorder.pause();
+        this.recordingPaused = true;
+        this.status = '录音已暂停';
+      }
+      this.recordingElapsedMs = this.recorder.elapsedMs();
+    } catch (error) {
+      this.status = errorMessage(error);
+    }
+  }
+
+  private markRecording(): void {
+    this.recordingMarkers = this.recorder.mark().length;
+    this.status = `已标记 ${formatTimestamp(this.recorder.elapsedMs())}`;
+  }
+
+  private startRecordTimer(): void {
+    this.stopRecordTimer();
+    this.recordTimer = setInterval(() => {
+      this.recordingElapsedMs = this.recorder.elapsedMs();
+    }, 500);
+  }
+
+  private stopRecordTimer(): void {
+    if (this.recordTimer >= 0) {
+      clearInterval(this.recordTimer);
+      this.recordTimer = -1;
+    }
+  }
+
+  // 后台录音：申请长时任务（audioRecording），失败则降级前台录音并明示。
+  // 需 module.json5 声明 backgroundModes 与 KEEP_BACKGROUND_RUNNING 权限。
+  private async startBackgroundRecording(): Promise<boolean> {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const agent = await wantAgent.getWantAgent({
+        wants: [{
+          bundleName: context.abilityInfo.bundleName,
+          abilityName: context.abilityInfo.name
+        }],
+        operationType: wantAgent.OperationType.START_ABILITY,
+        requestCode: 0,
+        wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
+      });
+      await backgroundTaskManager.startBackgroundRunning(
+        context, backgroundTaskManager.BackgroundMode.AUDIO_RECORDING, agent);
+      return true;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  private async stopBackgroundRecording(): Promise<void> {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      await backgroundTaskManager.stopBackgroundRunning(context);
+    } catch (error) {
+      // 未申请成功或已停止时忽略。
+    }
+  }
+
+  private async deleteSelected(): Promise<void> {
+    const current = this.selected;
+    if (current === null) {
+      return;
+    }
+    if (!this.confirmDelete) {
+      this.confirmDelete = true;
+      const task = this.taskOf(current.id);
+      this.status = task !== null && task.status !== TASK_DONE && task.status !== TASK_FAILED ?
+        '这条还在转写队列中，删除后转写一并取消。再点一次确认删除' :
+        '再点一次确认删除，删除后不可恢复';
+      return;
+    }
+    try {
+      await this.stopPlayback();
+      await this.repository!.delete(current.id);
+      this.tasks = this.tasks.filter((task: TranscriptionTask) => task.recordingId !== current.id);
+      this.confirmDelete = false;
+      this.selected = null;
+      await this.refreshLists();
+      this.status = '已删除';
     } catch (error) {
       this.status = errorMessage(error);
     }
@@ -477,12 +735,15 @@ struct Index {
       this.gist = item.gist;
     }
     this.showTranscript = false;
+    this.confirmDelete = false;
     this.showCleaned = false;
     this.confirmRegenerate = false;
     this.newTag = '';
   }
 
   private closeNote(): void {
+    this.stopPlayback();
+    this.confirmDelete = false;
     this.selected = null;
     this.refreshLists();
     this.status = this.items.length > 0 ? '选一条笔记' : '准备录音';
