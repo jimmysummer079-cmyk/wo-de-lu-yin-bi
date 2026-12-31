@@ -1,3 +1,5 @@
+import { TranscriptSegment, cloneSegment } from './Transcript';
+
 // 转写任务队列逻辑（纯逻辑）：状态机、重试策略、错误分类、结果合并。
 // 任务落盘为录音目录下的 task.json，应用重启后可断点续跑已完成分片。
 
@@ -20,6 +22,9 @@ export class ChunkState {
   attempts: number = 0;
   transcript: string = '';
   error: string = '';
+  // 本片在整段录音中的起始偏移与分段（接口真值或空，空时界面估算）。
+  startOffsetMs: number = 0;
+  segments: TranscriptSegment[] = [];
 }
 
 export class TranscriptionTask {
@@ -165,4 +170,25 @@ export function taskStatusLabel(task: TranscriptionTask | null): string {
     return '转写完成';
   }
   return '';
+}
+
+// 按分片顺序合并分段并加偏移；任一片无分段则返回空，调用方走文本估算。
+export function mergeSegments(task: TranscriptionTask): TranscriptSegment[] {
+  const ordered = task.chunks.slice().sort((left: ChunkState, right: ChunkState) => left.index - right.index);
+  const merged: TranscriptSegment[] = [];
+  for (let i = 0; i < ordered.length; i++) {
+    const chunk = ordered[i];
+    if (!chunk.segments || chunk.segments.length === 0) {
+      return [];
+    }
+    for (let j = 0; j < chunk.segments.length; j++) {
+      const segment = cloneSegment(chunk.segments[j]);
+      segment.startMs += chunk.startOffsetMs || 0;
+      segment.endMs += chunk.startOffsetMs || 0;
+      segment.index = merged.length;
+      segment.id = `seg-${merged.length}`;
+      merged.push(segment);
+    }
+  }
+  return merged;
 }

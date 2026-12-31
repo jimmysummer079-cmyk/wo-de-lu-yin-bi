@@ -1,13 +1,14 @@
-import { fileIo as fs } from '@kit.CoreFileKit';
-import { util } from '@kit.ArkTS';
 import { formatByExtension } from '../common/AudioImport';
 import { chunkAudio } from '../common/AudioChunking';
 import {
   CHUNK_DONE, CHUNK_FAILED, CHUNK_PENDING, CHUNK_RUNNING, TASK_DONE, TASK_FAILED, TASK_QUEUED, TASK_RUNNING,
-  TranscriptionTask, isTaskComplete, mergeTranscripts, newTask, nextPendingChunk, recoverTask,
+  TranscriptionTask, isTaskComplete, mergeSegments, mergeTranscripts, newTask, nextPendingChunk, recoverTask,
   retryDelayMs, shouldAutoRetry
 } from '../common/TranscriptionTask';
 import { RecordingRepository } from './RecordingRepository';
+import { TranscriptSegment } from '../common/Transcript';
+import { AudioChunk } from '../common/AudioChunking';
+import { atomicWriteText, readTextWithRecovery } from './SafeFile';
 import { SummaryClient, TranscribeError } from './SummaryClient';
 
 // 转写任务队列：任务落盘在录音目录 task.json，逐个录音顺序处理；
@@ -25,12 +26,12 @@ export class TranscriptionQueue {
   }
 
   async loadTask(recordingId: string): Promise<TranscriptionTask | null> {
-    try {
-      const text = await readTextFile(`${this.repository.recordingDir(recordingId)}/task.json`);
-      return recoverTask(JSON.parse(text) as TranscriptionTask);
-    } catch (error) {
+    const recovered = await readTextWithRecovery(
+      `${this.repository.recordingDir(recordingId)}/task.json`, '转写任务记录');
+    if (recovered.text === null) {
       return null;
     }
+    return recoverTask(JSON.parse(recovered.text) as TranscriptionTask);
   }
 
   // 入队：没有任务则按分片数建任务；已有任务保留已完成分片（断点续跑）。
@@ -134,10 +135,12 @@ export class TranscriptionQueue {
       try {
         const fileName = chunks.length > 1 ?
           `recording-part${chunkState.index + 1}.${extension}` : `recording.${extension}`;
-        const text = await this.client.transcribeBytes(
+        const detailed = await this.client.transcribeDetailed(
           fileName, format === null ? 'application/octet-stream' : format.mime, chunk.bytes);
         chunkState.status = CHUNK_DONE;
-        chunkState.transcript = text;
+        chunkState.transcript = detailed.text;
+        chunkState.segments = detailed.segments;
+        chunkState.startOffsetMs = chunkOffsetMs(chunks, chunkState.index);
         chunkState.error = '';
         await this.saveTask(task);
         this.notify(task);
@@ -167,6 +170,11 @@ export class TranscriptionQueue {
     this.notify(task);
   }
 
+  async mergedSegments(recordingId: string): Promise<TranscriptSegment[]> {
+    const task = await this.loadTask(recordingId);
+    return task === null ? [] : mergeSegments(task);
+  }
+
   async mergedTranscript(recordingId: string): Promise<string> {
     const task = await this.loadTask(recordingId);
     return task === null ? '' : mergeTranscripts(task);
@@ -174,15 +182,9 @@ export class TranscriptionQueue {
 
   private async saveTask(task: TranscriptionTask): Promise<void> {
     task.updatedAt = new Date().toISOString();
-    const path = `${this.repository.recordingDir(task.recordingId)}/task.json`;
-    const file = await fs.open(path, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-    try {
-      const encoder = new util.TextEncoder();
-      await fs.write(file.fd, encoder.encodeInto(JSON.stringify(task)).buffer);
-    } finally {
-      await fs.close(file.fd);
-    }
+    await atomicWriteText(`${this.repository.recordingDir(task.recordingId)}/task.json`, JSON.stringify(task));
   }
+
 
   private notify(task: TranscriptionTask): void {
     if (this.onTaskChanged !== null) {
@@ -196,16 +198,10 @@ function sleep(ms: number): Promise<void> {
     setTimeout(resolve, ms);
   });
 }
-
-async function readTextFile(path: string): Promise<string> {
-  const file = await fs.open(path, fs.OpenMode.READ_ONLY);
-  try {
-    const stat = await fs.stat(path);
-    const buffer = new ArrayBuffer(stat.size);
-    await fs.read(file.fd, buffer);
-    const decoder = util.TextDecoder.create('utf-8');
-    return decoder.decodeToString(new Uint8Array(buffer));
-  } finally {
-    await fs.close(file.fd);
+function chunkOffsetMs(chunks: AudioChunk[], index: number): number {
+  let offset = 0;
+  for (let i = 0; i < index && i < chunks.length; i++) {
+    offset += Math.round(chunks[i].durationSeconds * 1000);
   }
+  return offset;
 }

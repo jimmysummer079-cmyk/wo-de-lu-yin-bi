@@ -1,9 +1,14 @@
 import { describe, it, expect } from '@ohos/hypium';
 import { decodeWav, encodeWav } from '../../../main/ets/common/RecordingFormat';
-import { buildSummaryRequest, readSummary } from '../../../main/ets/common/SummaryProtocol';
+import { buildSummaryRequest, normalizeNoteFields, parseNoteSummary, readSummary } from '../../../main/ets/common/SummaryProtocol';
+import { NoteSection, OrganizableNote, TodoItem, cleanFillers, clearFolderFromNotes, dailyReview, defaultTemplateId, filterNotes, toggleTodo } from '../../../main/ets/common/NoteOrganization';
 import { checkImport, detectAudioFormat } from '../../../main/ets/common/AudioImport';
 import { chunkAac, chunkMp3, chunkWav, wavDurationSeconds } from '../../../main/ets/common/AudioChunking';
-import { classifyTranscribeError, mergeTranscripts, newTask, recoverTask, shouldAutoRetry } from '../../../main/ets/common/TranscriptionTask';
+import { classifyTranscribeError, mergeSegments, mergeTranscripts, newTask, recoverTask, shouldAutoRetry } from '../../../main/ets/common/TranscriptionTask';
+import { activeSegmentIndex, applyHotwords, buildChapters, editSegmentText, formatTimestamp, parseHotwords, renameSpeaker, segmentsFromText, segmentsToText } from '../../../main/ets/common/Transcript';
+import { readTranscriptResult } from '../../../main/ets/common/SummaryProtocol';
+import { buildMarkdown, buildPlainText, exportFileName, quickNoteTitle } from '../../../main/ets/common/NoteExport';
+import { BackupEntry, Sha256, buildManifest, isExcludedFromBackup, quarantineName, sha256Hex, verifyManifest } from '../../../main/ets/common/DataSafety';
 
 export default function recordingLogicTest() {
   describe('recordingLogic', () => {
@@ -73,6 +78,57 @@ export default function recordingLogicTest() {
       expect(classifyTranscribeError(413, '').message.includes('50MB')).assertTrue();
     });
 
+    it('segmentsFromTextEstimatesTimeline', 0, () => {
+      const segments = segmentsFromText('今天讨论鸿蒙录音笔。先做转写体验，点句能跳播！最后验收。', 30000);
+      expect(segments.length).assertEqual(3);
+      expect(segments[0].startMs).assertEqual(0);
+      expect(segments[2].endMs).assertEqual(30000);
+      expect(segments[0].estimated).assertTrue();
+      expect(activeSegmentIndex(segments, segments[1].startMs + 1)).assertEqual(1);
+      expect(formatTimestamp(65000)).assertEqual('01:05');
+      expect(formatTimestamp(3661000)).assertEqual('1:01:01');
+    });
+
+    it('detailedTranscriptUsesRealSegmentsAndSpeakers', 0, () => {
+      const result = readTranscriptResult(JSON.stringify({
+        text: '你好。我是张三。',
+        segments: [
+          { text: '你好。', begin_time: 0, end_time: 1200, speaker_id: '1' },
+          { text: '我是张三。', begin_time: 1.2, end_time: 3.0, speaker_id: '2' }
+        ]
+      }));
+      expect(result.segments.length).assertEqual(2);
+      expect(result.segments[0].estimated).assertFalse();
+      expect(result.segments[1].startMs).assertEqual(1200);
+      expect(result.segments[1].speakerName).assertEqual('说话人2');
+      const renamed = renameSpeaker(result.segments, 'speaker-2', '张三');
+      expect(segmentsToText(renamed).includes('张三：我是张三。')).assertTrue();
+      const edited = editSegmentText(renamed, 0, '你好，开始吧。');
+      expect(edited[0].edited).assertTrue();
+    });
+
+    it('hotwordsParseAndCorrect', 0, () => {
+      const entries = parseHotwords('鸿蒙录音笔\n闪念贝壳\n听脑AI=听脑AI\n鸿门=鸿蒙');
+      expect(entries.length).assertEqual(4);
+      const applied = applyHotwords('鸿门录音笔对标闪念贝壳', entries);
+      expect(applied.text).assertEqual('鸿蒙录音笔对标闪念贝壳');
+      expect(applied.replacements).assertEqual(1);
+    });
+
+    it('chaptersAndChunkSegmentMerge', 0, () => {
+      const long = segmentsFromText('第一章内容。'.repeat(20), 900000);
+      expect(buildChapters(long).length >= 2).assertTrue();
+      const task = newTask('rec-2', 2, '2026-12-31T00:00:00.000Z');
+      task.chunks[0].segments = segmentsFromText('第一段。', 480000);
+      task.chunks[1].segments = segmentsFromText('第二段。', 60000);
+      task.chunks[1].startOffsetMs = 480000;
+      const merged = mergeSegments(task);
+      expect(merged.length).assertEqual(2);
+      expect(merged[1].startMs).assertEqual(480000);
+      task.chunks[1].segments = [];
+      expect(mergeSegments(task).length).assertEqual(0);
+    });
+
     it('wavDurationUsesDeclaredDataSize', 0, () => {
       const wav = encodeWav(new Uint8Array(32000 * 1000),
         { sampleRate: 16000, channels: 1, bitsPerSample: 16 });
@@ -97,6 +153,151 @@ export default function recordingLogicTest() {
       const tooBig = checkImport(129 * 1024 * 1024, floatWav, -1);
       expect(tooBig.ok).assertFalse();
       expect(tooBig.message.includes('128')).assertTrue();
+    });
+
+    it('templatesBuildSectionPrompts', 0, () => {
+      expect(buildSummaryRequest('转写', 'm', 'meeting').messages[0].content.includes('议题/结论/分工/风险')).assertTrue();
+      expect(buildSummaryRequest('转写', 'm', 'class').messages[0].content.includes('知识点')).assertTrue();
+      expect(buildSummaryRequest('转写', 'm', 'interview').messages[0].content.includes('原话摘录')).assertTrue();
+      expect(buildSummaryRequest('转写', 'm', 'spark').messages[0].content.includes('下一步小实验')).assertTrue();
+      expect(buildSummaryRequest('转写', 'm', 'meeting').messages[0].content.includes('JSON')).assertTrue();
+      expect(defaultTemplateId(60000)).assertEqual('spark');
+      expect(defaultTemplateId(600000)).assertEqual('meeting');
+    });
+
+    it('parsesNewSummaryFormat', 0, () => {
+      const raw = '{"title":"周会","gist":"确定上线时间","tags":["上线","上线","排期"],' +
+        '"sections":[{"heading":"结论","items":["周五上线"]}],' +
+        '"todos":[{"text":"发公告","dueText":"周四"}],"cleanedText":"确定周五上线。"}';
+      const note = parseNoteSummary(raw, '嗯那个确定周五上线');
+      expect(note.parseFailed).assertFalse();
+      expect(note.tags.length).assertEqual(2);
+      expect(note.sections[0].heading).assertEqual('结论');
+      expect(note.todoItems[0].dueText).assertEqual('周四');
+      expect(note.cleanedText).assertEqual('确定周五上线。');
+    });
+
+    it('degradesOnInvalidJsonKeepingTranscript', 0, () => {
+      const note = parseNoteSummary('这不是 JSON', '嗯，那个明天开会讨论排期。');
+      expect(note.parseFailed).assertTrue();
+      expect(note.tags.length).assertEqual(0);
+      expect(note.cleanedText.includes('明天开会')).assertTrue();
+      expect(note.cleanedText.includes('那个')).assertFalse();
+    });
+
+    it('normalizesLegacyRecordFields', 0, () => {
+      const legacy = JSON.parse('{"id":"old-1","title":"旧笔记","createdAt":"2026-12-01T12:00:00.000Z",' +
+        '"durationMs":60000,"transcript":"","summary":"{\\"title\\":\\"旧\\",\\"gist\\":\\"旧结论\\",' +
+        '\\"points\\":[\\"观点一\\"],\\"todos\\":[\\"旧待办\\"]}"}') as OrganizableNote;
+      normalizeNoteFields(legacy);
+      expect(legacy.gist).assertEqual('旧结论');
+      expect(legacy.todos.length).assertEqual(1);
+      expect(legacy.todos[0].text).assertEqual('旧待办');
+      expect(legacy.tags.length).assertEqual(0);
+    });
+
+    it('cleanFillersKeepsBodyWords', 0, () => {
+      const cleaned = cleanFillers('嗯，那个我们那个方案就是说先上线。先上线。先上线。');
+      expect(cleaned.includes('方案')).assertTrue();
+      expect(cleaned.startsWith('嗯')).assertFalse();
+      expect(cleaned.split('先上线').length).assertEqual(3);
+      expect(cleaned.includes('就是说')).assertFalse();
+      expect(cleaned.includes('那个方案')).assertTrue();
+    });
+
+    it('searchAndFilterNotes', 0, () => {
+      const a = makeNote('a', '排期会', '2026-12-31T12:00:00.000Z');
+      a.gist = '周五上线';
+      a.tags = ['上线'];
+      a.folderId = 'f1';
+      const b = makeNote('b', '读书笔记', '2026-12-30T12:00:00.000Z');
+      b.cleanedText = '讲了排期方法';
+      const notes: OrganizableNote[] = [a, b];
+      expect(filterNotes(notes, '上线', '', '').length).assertEqual(1);
+      expect(filterNotes(notes, '排期', '', '').length).assertEqual(2);
+      expect(filterNotes(notes, '', '__none', '').length).assertEqual(1);
+      expect(filterNotes(notes, '', 'f1', '上线').length).assertEqual(1);
+      expect(filterNotes(notes, '', '', '不存在').length).assertEqual(0);
+    });
+
+    it('todoToggleSurvivesSerialization', 0, () => {
+      const todo = new TodoItem();
+      todo.id = 'todo-0';
+      todo.text = '发公告';
+      const toggled = toggleTodo([todo], 'todo-0');
+      const restored = JSON.parse(JSON.stringify(toggled)) as TodoItem[];
+      expect(restored[0].done).assertTrue();
+    });
+
+    it('dailyReviewAggregates', 0, () => {
+      const today = makeNote('t', '今日', '2026-12-31T12:00:00.000Z');
+      const old = makeNote('o', '旧的', '2026-12-01T12:00:00.000Z');
+      const todo = new TodoItem();
+      todo.id = 'todo-0';
+      todo.text = '未完成';
+      old.todos = [todo];
+      const review = dailyReview([today, old], '2026-12-31', 7);
+      expect(review.todayCount).assertEqual(1);
+      expect(review.openTodos.length).assertEqual(1);
+      expect(review.randomOldId).assertEqual('o');
+    });
+
+    it('deletingFolderKeepsNotesUnclassified', 0, () => {
+      const note = makeNote('a', '笔记', '2026-12-31T12:00:00.000Z');
+      note.folderId = 'f1';
+      expect(clearFolderFromNotes([note], 'f1')).assertEqual(1);
+      expect(note.folderId).assertEqual('');
+    it('exportsMarkdownAndPlainText', 0, () => {
+      const note = {
+        title: '新录音', createdAt: '2026-12-31T20:30:00.000Z', durationMs: 65000, source: 'audio',
+        transcript: '今天定了排期',
+        summary: '{"title":"排期会","gist":"下周交付","points":["先做导出"],"todos":["周五验收"]}'
+      };
+      const markdown = buildMarkdown(note);
+      expect(markdown.includes('# 排期会')).assertTrue();
+      expect(markdown.includes('## 一句话结论')).assertTrue();
+      expect(markdown.includes('- [ ] 周五验收')).assertTrue();
+      expect(markdown.includes('## 转写原文')).assertTrue();
+      expect(buildPlainText(note).includes('待办：周五验收')).assertTrue();
+      expect(exportFileName(note, 'md')).assertEqual('排期会-202612312030.md');
+    });
+
+    it('quickNoteTitleAndTextExport', 0, () => {
+      expect(quickNoteTitle('# 买牛奶\n明天')).assertEqual('买牛奶');
+      expect(quickNoteTitle('   ')).assertEqual('文字速记');
+      const note = {
+        title: '买牛奶', createdAt: '2026-12-31T20:31:00.000Z', durationMs: 0, source: 'text',
+        transcript: '买牛奶', summary: ''
+      };
+      expect(buildMarkdown(note).includes('## 速记原文')).assertTrue();
+      expect(buildMarkdown(note).includes('文字速记')).assertTrue();
+    it('sha256KnownVectors', 0, () => {
+      expect(sha256Hex(new Uint8Array(0)))
+        .assertEqual('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+      const abc = new Uint8Array([97, 98, 99]);
+      expect(sha256Hex(abc))
+        .assertEqual('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+      const incremental = new Sha256();
+      incremental.update(new Uint8Array([97]));
+      incremental.update(new Uint8Array([98, 99]));
+      expect(incremental.digestHex()).assertEqual(sha256Hex(abc));
+    });
+
+    it('backupManifestExcludesKeyAndVerifies', 0, () => {
+      expect(isExcludedFromBackup('rec-1/apiKey.txt')).assertTrue();
+      expect(isExcludedFromBackup('preferences/model-config.json')).assertTrue();
+      expect(isExcludedFromBackup('rec-1/record.json')).assertFalse();
+      expect(quarantineName('record.json', 123)).assertEqual('record.json.corrupt-123');
+      const audio = backupEntry('rec-1/audio.wav', 100, 'a'.repeat(64));
+      const key = backupEntry('apiKey', 10, 'b'.repeat(64));
+      const manifest = buildManifest([audio, key], '2026-12-31T00:00:00.000Z');
+      expect(manifest.entries.length).assertEqual(1);
+      expect(verifyManifest(manifest, [audio]).ok).assertTrue();
+      const damaged = backupEntry('rec-1/audio.wav', 100, 'c'.repeat(64));
+      const result = verifyManifest(manifest, [damaged]);
+      expect(result.ok).assertFalse();
+      expect(result.problems[0].includes('损坏')).assertTrue();
+      expect(verifyManifest(manifest, []).problems[0].includes('缺失')).assertTrue();
     });
   });
 }
@@ -138,4 +339,20 @@ function concatBytes(frame: Uint8Array, count: number): Uint8Array {
     out.set(frame, index * frame.byteLength);
   }
   return out;
+}
+
+function makeNote(id: string, title: string, createdAt: string): OrganizableNote {
+  return {
+    id, title, createdAt, durationMs: 60000, transcript: '', summary: '',
+    templateId: '', gist: '', tags: [], folderId: '', todos: [],
+    cleanedText: '', sections: [], aiMeta: ''
+  };
+}
+
+function backupEntry(path: string, size: number, sha256: string): BackupEntry {
+  const entry = new BackupEntry();
+  entry.path = path;
+  entry.size = size;
+  entry.sha256 = sha256;
+  return entry;
 }

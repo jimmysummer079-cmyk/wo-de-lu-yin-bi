@@ -3,21 +3,44 @@ import { util } from '@kit.ArkTS';
 import { encodeWav, PcmFormat } from '../common/RecordingFormat';
 import { checkImport } from '../common/AudioImport';
 import { wavDurationSeconds } from '../common/AudioChunking';
+import { NoteFolder, NoteSection, OrganizableNote, TodoItem, clearFolderFromNotes } from '../common/NoteOrganization';
+import { normalizeNoteFields } from '../common/SummaryProtocol';
+import { quickNoteTitle } from '../common/NoteExport';
+import { TranscriptSegment } from '../common/Transcript';
+import { atomicWriteText, readTextWithRecovery } from './SafeFile';
 
-export class RecordingItem {
+export class RecordingItem implements OrganizableNote {
   id: string = '';
   title: string = '';
   createdAt: string = '';
   durationMs: number = 0;
   transcript: string = '';
   summary: string = '';
+  templateId: string = '';
+  gist: string = '';
+  tags: string[] = [];
+  folderId: string = '';
+  todos: TodoItem[] = [];
+  cleanedText: string = '';
+  sections: NoteSection[] = [];
+  aiMeta: string = '';
+  // 'audio' 录音/导入，'text' 文字速记；旧 record.json 无此字段，按录音处理。
+  source: string = 'audio';
+  // 分段转写（时间/说话人/修正标记）；旧记录无此字段，list 时补空数组。
+  segments: TranscriptSegment[] = [];
 }
 
 const FORMAT: PcmFormat = { sampleRate: 16000, channels: 1, bitsPerSample: 16 };
 
 export class RecordingRepository {
   private readonly root: string;
+  // 最近一次 list() 的损坏恢复/隔离提示，界面展示后清空。
+  warnings: string[] = [];
   constructor(root: string) { this.root = root; }
+
+  rootPath(): string {
+    return this.root;
+  }
 
   async save(pcm: Uint8Array, durationMs: number): Promise<RecordingItem> {
     const id = util.generateRandomUUID();
@@ -32,14 +55,48 @@ export class RecordingRepository {
     return item;
   }
 
+  // 文字速记与录音共用同一数据模型：正文存 transcript，无音频文件，可直接提炼/导出/分享。
+  async saveText(text: string): Promise<RecordingItem> {
+    const body = text.trim();
+    if (body.length === 0) {
+      throw new Error('先写点内容再保存');
+    }
+    const id = util.generateRandomUUID();
+    const item = new RecordingItem();
+    item.id = id;
+    item.title = quickNoteTitle(body);
+    item.createdAt = new Date().toISOString();
+    item.durationMs = 0;
+    item.transcript = body;
+    item.source = 'text';
+    await fs.mkdir(`${this.root}/${id}`);
+    await this.writeItem(item);
+    return item;
+  }
+
   async list(): Promise<RecordingItem[]> {
-    const names = await fs.listFile(this.root);
+    const names = await fs.listFile(this.root).catch((): string[] => []);
     const items: RecordingItem[] = [];
+    this.warnings = [];
     for (const name of names) {
-      try {
-        items.push(JSON.parse(await readText(`${this.root}/${name}/record.json`)) as RecordingItem);
-      } catch (error) {
-        continue;
+      const recovered = await readTextWithRecovery(`${this.root}/${name}/record.json`, '一条录音记录');
+      if (recovered.warning.length > 0) {
+        this.warnings.push(recovered.warning);
+      }
+      if (recovered.text !== null) {
+        try {
+          const item = JSON.parse(recovered.text) as RecordingItem;
+          normalizeNoteFields(item);
+          if (!item.segments) {
+            item.segments = [];
+          }
+          if (!item.source) {
+            item.source = 'audio';
+          }
+          items.push(item);
+        } catch (error) {
+          continue;
+        }
       }
     }
     return items.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
@@ -85,6 +142,79 @@ export class RecordingRepository {
     return item;
   }
 
+  async listFolders(): Promise<NoteFolder[]> {
+    try {
+      const parsed = JSON.parse(await readText(`${this.root}/folders.json`)) as NoteFolder[];
+      const folders: NoteFolder[] = [];
+      for (let index = 0; index < parsed.length; index++) {
+        const folder = new NoteFolder();
+        folder.id = parsed[index].id ?? '';
+        folder.name = (parsed[index].name ?? '').trim();
+        folder.createdAt = parsed[index].createdAt ?? '';
+        folder.sortOrder = parsed[index].sortOrder ?? index;
+        if (folder.id.length > 0 && folder.name.length > 0) {
+          folders.push(folder);
+        }
+      }
+      return folders.sort((left, right) => left.sortOrder - right.sortOrder);
+    } catch (error) {
+      return [];
+    }
+  }
+
+  async createFolder(name: string): Promise<NoteFolder> {
+    const trimmed = name.trim().slice(0, 24);
+    if (trimmed.length === 0) {
+      throw new Error('文件夹名字不能为空');
+    }
+    const folders = await this.listFolders();
+    for (let index = 0; index < folders.length; index++) {
+      if (folders[index].name === trimmed) {
+        throw new Error('已经有同名文件夹了');
+      }
+    }
+    const folder = new NoteFolder();
+    folder.id = util.generateRandomUUID();
+    folder.name = trimmed;
+    folder.createdAt = new Date().toISOString();
+    folder.sortOrder = folders.length;
+    folders.push(folder);
+    await this.writeFolders(folders);
+    return folder;
+  }
+
+  // 删文件夹不删笔记：受影响笔记 folderId 置空并落盘。
+  async deleteFolder(folderId: string): Promise<number> {
+    const folders = await this.listFolders();
+    const kept: NoteFolder[] = [];
+    for (let index = 0; index < folders.length; index++) {
+      if (folders[index].id !== folderId) {
+        kept.push(folders[index]);
+      }
+    }
+    const items = await this.list();
+    const affected: RecordingItem[] = [];
+    for (let index = 0; index < items.length; index++) {
+      if (items[index].folderId === folderId) {
+        affected.push(items[index]);
+      }
+    }
+    const changed = clearFolderFromNotes(items, folderId);
+    for (let index = 0; index < affected.length; index++) {
+      await this.writeItem(affected[index]);
+    }
+    await this.writeFolders(kept);
+    return changed;
+  }
+
+  private async writeFolders(folders: NoteFolder[]): Promise<void> {
+    const file = await fs.open(`${this.root}/folders.json`,
+      fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    const encoder = new util.TextEncoder();
+    await fs.write(file.fd, encoder.encodeInto(JSON.stringify(folders)).buffer);
+    await fs.close(file.fd);
+  }
+
   recordingDir(id: string): string {
     return `${this.root}/${id}`;
   }
@@ -124,10 +254,9 @@ export class RecordingRepository {
   }
 
   private async writeItem(item: RecordingItem): Promise<void> {
-    const file = await fs.open(`${this.root}/${item.id}/record.json`, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-    await fs.write(file.fd, itemToBytes(item).buffer);
-    await fs.close(file.fd);
+    await atomicWriteText(`${this.root}/${item.id}/record.json`, JSON.stringify(item));
   }
+
 }
 
 async function readBytes(path: string): Promise<ArrayBuffer> {
@@ -139,15 +268,7 @@ async function readBytes(path: string): Promise<ArrayBuffer> {
   return buffer;
 }
 
-async function readText(path: string): Promise<string> {
-  const decoder = util.TextDecoder.create('utf-8');
-  return decoder.decodeToString(new Uint8Array(await readBytes(path)));
-}
 
-function itemToBytes(item: RecordingItem): Uint8Array {
-  const encoder = new util.TextEncoder();
-  return encoder.encodeInto(JSON.stringify(item));
-}
 
 async function readHead(path: string, maxBytes: number): Promise<Uint8Array> {
   const file = await fs.open(path, fs.OpenMode.READ_ONLY);

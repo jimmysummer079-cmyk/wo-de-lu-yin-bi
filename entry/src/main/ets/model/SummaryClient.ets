@@ -1,7 +1,9 @@
 import { http } from '@kit.NetworkKit';
 import { preferences } from '@kit.ArkData';
+import { asset } from '@kit.AssetStoreKit';
+import { util } from '@kit.ArkTS';
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { ModelConfig, SPEECH_BOUNDARY, buildSpeechBody, buildSummaryRequest, readSummary, readTranscript, transcriptionUrl } from '../common/SummaryProtocol';
+import { ModelConfig, SPEECH_BOUNDARY, TranscriptResult, buildSpeechBody, buildSummaryRequest, readSummary, readTranscriptResult, transcriptionUrl } from '../common/SummaryProtocol';
 import { detectAudioFormat, formatSize, MAX_TRANSCRIBE_BYTES, supportedFormatLabels } from '../common/AudioImport';
 import { classifyTranscribeError } from '../common/TranscriptionTask';
 
@@ -23,18 +25,45 @@ export class SummaryClient {
 
   async load(): Promise<ModelConfig> {
     const store = await preferences.getPreferences(this.context, STORE);
-    return {
-      endpoint: String(await store.get('endpoint', 'https://api.minimaxi.com/v1/chat/completions')),
-      model: String(await store.get('model', 'Mini' + 'Max-M4')),
-      apiKey: String(await store.get('apiKey', ''))
-    };
+    const endpoint = String(await store.get('endpoint', 'https://api.minimaxi.com/v1/chat/completions'));
+    const model = String(await store.get('model', 'Mini' + 'Max-M4'));
+    let key = await readKeyFromAssetStore();
+    if (key.length === 0) {
+      // 旧版明文 key 在 Preferences 里：迁移到 AssetStore 后删明文。
+      const legacy = String(await store.get('apiKey', ''));
+      if (legacy.length > 0) {
+        await writeKeyToAssetStore(legacy);
+        key = legacy;
+        await store.delete('apiKey');
+        await store.flush();
+      }
+    }
+    return { endpoint: endpoint, model: model, apiKey: key };
   }
 
   async save(config: ModelConfig): Promise<void> {
     const store = await preferences.getPreferences(this.context, STORE);
     await store.put('endpoint', config.endpoint);
     await store.put('model', config.model);
-    await store.put('apiKey', config.apiKey);
+    // Key 只进 AssetStore，Preferences 里不留明文。
+    await store.delete('apiKey');
+    await store.flush();
+    if (config.apiKey.length > 0) {
+      await writeKeyToAssetStore(config.apiKey);
+    } else {
+      await removeKeyFromAssetStore();
+    }
+  }
+
+  // 热词词表（个性化词库）：一行一个，纠错写「误写=正词」，存 Preferences。
+  async loadHotwords(): Promise<string> {
+    const store = await preferences.getPreferences(this.context, STORE);
+    return String(await store.get('hotwords', ''));
+  }
+
+  async saveHotwords(hotwords: string): Promise<void> {
+    const store = await preferences.getPreferences(this.context, STORE);
+    await store.put('hotwords', hotwords);
     await store.flush();
   }
 
@@ -49,6 +78,10 @@ export class SummaryClient {
 
   // 单片转写：调用方（任务队列）负责分片，保证单片在 500 秒 / 50MB 内。
   async transcribeBytes(fileName: string, mime: string, bytes: Uint8Array): Promise<string> {
+    return (await this.transcribeDetailed(fileName, mime, bytes)).text;
+  }
+
+  async transcribeDetailed(fileName: string, mime: string, bytes: Uint8Array): Promise<TranscriptResult> {
     const config = await this.load();
     if (!config.endpoint || !config.apiKey) {
       throw new TranscribeError('请先在模型配置里填好接口地址和 API Key，再开始转写。', 401, false);
@@ -77,7 +110,7 @@ export class SummaryClient {
         throw new TranscribeError(classified.message, response.responseCode, classified.retryable);
       }
       try {
-        return readTranscript(String(response.result));
+        return readTranscriptResult(String(response.result));
       } catch (emptyError) {
         // 空转写重试也不会有人声，不可重试，避免无限重试。
         throw new TranscribeError('这段没有识别到人声内容，确认录音里有说话声再重试。', response.responseCode, false);
@@ -93,7 +126,7 @@ export class SummaryClient {
     }
   }
 
-  async summarize(transcript: string): Promise<string> {
+  async summarize(transcript: string, templateId: string = 'meeting'): Promise<string> {
     const config = await this.load();
     if (!config.endpoint || !config.model || !config.apiKey) {
       throw new Error('请先完整配置接口、模型和密钥');
@@ -103,7 +136,8 @@ export class SummaryClient {
       const response = await client.request(config.endpoint, {
         method: http.RequestMethod.POST,
         header: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}` },
-        extraData: JSON.stringify(buildSummaryRequest(transcript, config.model)),
+        extraData: JSON.stringify(buildSummaryRequest(transcript, config.model, templateId,
+          (await this.loadHotwords()).split(/[\n,，;；]/).map((w: string) => w.trim()).filter((w: string) => w.length > 0))),
         expectDataType: http.HttpDataType.STRING
       });
       if (response.responseCode < 200 || response.responseCode >= 300) {
@@ -156,4 +190,50 @@ async function readFileBytes(path: string): Promise<Uint8Array> {
     await fs.close(file.fd);
   }
   return new Uint8Array(buffer);
+}
+
+const KEY_ALIAS: string = 'model-api-key';
+
+function encodeText(text: string): Uint8Array {
+  return new util.TextEncoder().encodeInto(text);
+}
+
+async function readKeyFromAssetStore(): Promise<string> {
+  const query: asset.AssetMap = new Map();
+  query.set(asset.Tag.ALIAS, encodeText(KEY_ALIAS));
+  query.set(asset.Tag.RETURN_TYPE, asset.ReturnType.ALL);
+  try {
+    const result = await asset.query(query);
+    if (result.length === 0) {
+      return '';
+    }
+    const secret = result[0].get(asset.Tag.SECRET) as Uint8Array;
+    return secret === undefined ? '' : util.TextDecoder.create('utf-8').decodeToString(secret);
+  } catch (error) {
+    return '';
+  }
+}
+
+async function writeKeyToAssetStore(key: string): Promise<void> {
+  const attributes: asset.AssetMap = new Map();
+  attributes.set(asset.Tag.ALIAS, encodeText(KEY_ALIAS));
+  attributes.set(asset.Tag.SECRET, encodeText(key));
+  attributes.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_FIRST_UNLOCKED);
+  attributes.set(asset.Tag.SYNC_TYPE, asset.SyncType.NEVER);
+  attributes.set(asset.Tag.CONFLICT_RESOLUTION, asset.ConflictResolution.OVERWRITE);
+  try {
+    await asset.add(attributes);
+  } catch (error) {
+    throw new Error('系统安全存储暂时不可用，API Key 没有保存（不会改存明文）。解锁设备后重试。');
+  }
+}
+
+async function removeKeyFromAssetStore(): Promise<void> {
+  const query: asset.AssetMap = new Map();
+  query.set(asset.Tag.ALIAS, encodeText(KEY_ALIAS));
+  try {
+    await asset.remove(query);
+  } catch (error) {
+    // 本来就没有 key 时忽略。
+  }
 }
