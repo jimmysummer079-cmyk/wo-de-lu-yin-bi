@@ -26,15 +26,17 @@ export async function exportMarkdown(context: common.UIAbilityContext, item: Rec
 
 // 系统分享：把笔记纯文本交给系统分享面板（备忘录、微信、文件管理等由用户选）。
 export async function shareNote(context: common.UIAbilityContext, item: RecordingItem): Promise<void> {
-  const shareData = new systemShare.SharedData({
+  const record: systemShare.SharedRecord = {
     utd: utd.UniformDataType.TEXT,
     content: buildPlainText(item),
     title: noteTitle(item),
     description: item.source === 'text' ? '文字速记' : '录音笔记'
-  });
+  };
+  const shareData = new systemShare.SharedData(record);
   const controller = new systemShare.ShareController(shareData);
-  await controller.show(context, {
+  const shareOptions: systemShare.ShareControllerOptions = {
     selectionMode: systemShare.SelectionMode.SINGLE,
     previewMode: systemShare.SharePreviewMode.DETAIL
-  });
+  };
+  await controller.show(context, shareOptions);
 }

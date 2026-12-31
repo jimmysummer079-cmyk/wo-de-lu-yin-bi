@@ -38,7 +38,7 @@ export class PhoneRecorder {
     if (!this.capturer || this.paused) {
       return;
     }
-    await this.capturer.pause();
+    // AudioCapturer 无 pause：暂停期间丢弃采样（readData 已按 paused 过滤），时长不累计。
     this.accumulatedMs = this.elapsedMs();
     this.paused = true;
   }
@@ -47,7 +47,6 @@ export class PhoneRecorder {
     if (!this.capturer || !this.paused) {
       return;
     }
-    await this.capturer.start();
     this.segmentStartedAt = Date.now();
     this.paused = false;
   }

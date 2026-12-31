@@ -5,12 +5,12 @@ import { checkImport } from '../common/AudioImport';
 import { wavDurationSeconds } from '../common/AudioChunking';
 import { NoteFolder, NoteSection, OrganizableNote, TodoItem, clearFolderFromNotes } from '../common/NoteOrganization';
 import { normalizeNoteFields } from '../common/SummaryProtocol';
-import { quickNoteTitle } from '../common/NoteExport';
+import { ExportNote, quickNoteTitle } from '../common/NoteExport';
 import { TranscriptSegment } from '../common/Transcript';
-import { atomicWriteText, readTextWithRecovery } from './SafeFile';
+import { atomicWriteText, readText, readTextWithRecovery } from './SafeFile';
 import { normalizeMarkers } from '../common/Playback';
 
-export class RecordingItem implements OrganizableNote {
+export class RecordingItem implements OrganizableNote, ExportNote {
   id: string = '';
   title: string = '';
   createdAt: string = '';

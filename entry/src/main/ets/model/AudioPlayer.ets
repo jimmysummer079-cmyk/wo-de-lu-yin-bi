@@ -92,7 +92,7 @@ export class AudioPlayer {
     this.player = player;
     this.loadedPath = path;
     if (this.speed !== 1) {
-      await player.setSpeed(speedMode(this.speed)).catch(() => undefined);
+      try { await player.setSpeed(speedMode(this.speed)); } catch (e) { }
     }
   }
 }

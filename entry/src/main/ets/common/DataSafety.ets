@@ -199,7 +199,7 @@ function hex8(value: number): string {
   const digits = '0123456789abcdef';
   let text = '';
   for (let shift = 28; shift >= 0; shift -= 4) {
-    text += digits[(value >>> shift) & 0x0f];
+    text += digits.charAt((value >>> shift) & 0x0f);
   }
   return text;
 }
