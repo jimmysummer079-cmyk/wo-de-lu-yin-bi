@@ -2,6 +2,18 @@ import { http } from '@kit.NetworkKit';
 import { preferences } from '@kit.ArkData';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { ModelConfig, SPEECH_BOUNDARY, buildSpeechBody, buildSummaryRequest, readSummary, readTranscript, transcriptionUrl } from '../common/SummaryProtocol';
+import { detectAudioFormat, formatSize, MAX_TRANSCRIBE_BYTES, supportedFormatLabels } from '../common/AudioImport';
+import { classifyTranscribeError } from '../common/TranscriptionTask';
+
+export class TranscribeError extends Error {
+  statusCode: number = 0;
+  retryable: boolean = false;
+  constructor(message: string, statusCode: number, retryable: boolean) {
+    super(message);
+    this.statusCode = statusCode;
+    this.retryable = retryable;
+  }
+}
 
 const STORE = 'ideashell-mvp';
 
@@ -27,12 +39,25 @@ export class SummaryClient {
   }
 
   async transcribe(audioPath: string): Promise<string> {
+    const bytes = await readFileBytes(audioPath);
+    const format = detectAudioFormat(bytes.slice(0, 65536));
+    if (format === null) {
+      throw new Error(`认不出这个文件的格式。目前支持 ${supportedFormatLabels()}。`);
+    }
+    return this.transcribeBytes(`recording.${format.extension}`, format.mime, bytes);
+  }
+
+  // 单片转写：调用方（任务队列）负责分片，保证单片在 500 秒 / 50MB 内。
+  async transcribeBytes(fileName: string, mime: string, bytes: Uint8Array): Promise<string> {
     const config = await this.load();
     if (!config.endpoint || !config.apiKey) {
-      throw new Error('请先完整配置接口和密钥');
+      throw new TranscribeError('请先在模型配置里填好接口地址和 API Key，再开始转写。', 401, false);
     }
-    const kind = await audioKind(audioPath);
-    const body = buildSpeechBody(kind.name, kind.type, await readFileBytes(audioPath));
+    if (bytes.byteLength > MAX_TRANSCRIBE_BYTES) {
+      const classified = classifyTranscribeError(413, '');
+      throw new TranscribeError(classified.message, 413, false);
+    }
+    const body = buildSpeechBody(fileName, mime, bytes);
     const client = http.createHttp();
     try {
       const response = await client.request(transcriptionUrl(config.endpoint), {
@@ -43,12 +68,26 @@ export class SummaryClient {
           language: 'zh'
         },
         extraData: body,
-        expectDataType: http.HttpDataType.STRING
+        expectDataType: http.HttpDataType.STRING,
+        connectTimeout: 30000,
+        readTimeout: 300000
       });
       if (response.responseCode < 200 || response.responseCode >= 300) {
-        throw new Error(`录音识别返回 ${response.responseCode}：${apiMessage(String(response.result))}`);
+        const classified = classifyTranscribeError(response.responseCode, apiMessage(String(response.result)));
+        throw new TranscribeError(classified.message, response.responseCode, classified.retryable);
       }
-      return readTranscript(String(response.result));
+      try {
+        return readTranscript(String(response.result));
+      } catch (emptyError) {
+        // 空转写重试也不会有人声，不可重试，避免无限重试。
+        throw new TranscribeError('这段没有识别到人声内容，确认录音里有说话声再重试。', response.responseCode, false);
+      }
+    } catch (error) {
+      if (error instanceof TranscribeError) {
+        throw error;
+      }
+      const classified = classifyTranscribeError(0, '');
+      throw new TranscribeError(classified.message, 0, true);
     } finally {
       client.destroy();
     }
@@ -102,7 +141,9 @@ async function readFileBytes(path: string): Promise<Uint8Array> {
   const stat = await fs.stat(path);
   const size = stat.size;
   if (size <= 0 || size > 50 * 1024 * 1024) {
-    throw new Error(`录音大小需在 1B 到 50MB 之间，当前 ${size} 字节`);
+    throw new Error(size <= 0 ? '录音文件是空的，换一个文件再试。' :
+      `这段录音有 ${formatSize(size)}，超过单次转写上限 ${formatSize(MAX_TRANSCRIBE_BYTES)}。` +
+      '长录音请从导入入口重新导入，会自动分片转写。');
   }
   const file = await fs.open(path, fs.OpenMode.READ_ONLY);
   const buffer = new ArrayBuffer(size);
@@ -115,32 +156,4 @@ async function readFileBytes(path: string): Promise<Uint8Array> {
     await fs.close(file.fd);
   }
   return new Uint8Array(buffer);
-}
-
-async function audioKind(path: string): Promise<AudioKind> {
-  const file = await fs.open(path, fs.OpenMode.READ_ONLY);
-  const buffer = new ArrayBuffer(12);
-  await fs.read(file.fd, buffer);
-  await fs.close(file.fd);
-  const bytes = new Uint8Array(buffer);
-  const head = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
-  const brand = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
-  if (head === 'RIFF') return audioKindOf('recording.wav', 'audio/wav');
-  if (head === 'fLaC') return audioKindOf('recording.flac', 'audio/flac');
-  if (head === 'OggS') return audioKindOf('recording.ogg', 'audio/ogg');
-  if (head === 'ID3' || bytes[0] === 0xff) return audioKindOf('recording.mp3', 'audio/mpeg');
-  if (brand === 'ftyp') return audioKindOf('recording.m4a', 'audio/mp4');
-  return audioKindOf('recording.wav', 'audio/wav');
-}
-
-function audioKindOf(name: string, type: string): AudioKind {
-  const kind = new AudioKind();
-  kind.name = name;
-  kind.type = type;
-  return kind;
-}
-
-class AudioKind {
-  name: string = '';
-  type: string = '';
 }

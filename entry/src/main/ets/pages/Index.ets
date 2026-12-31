@@ -4,6 +4,8 @@ import { NoteSummary, parseNoteSummary } from '../common/SummaryProtocol';
 import { PhoneRecorder } from '../model/PhoneRecorder';
 import { RecordingItem, RecordingRepository } from '../model/RecordingRepository';
 import { SummaryClient } from '../model/SummaryClient';
+import { TranscriptionQueue } from '../model/TranscriptionQueue';
+import { TASK_DONE, TASK_FAILED, TASK_QUEUED, TranscriptionTask, taskStatusLabel } from '../common/TranscriptionTask';
 
 const PERMISSIONS: Permissions[] = ['ohos.permission.MICROPHONE'];
 
@@ -18,6 +20,7 @@ struct Index {
   @State showSettings: boolean = false;
   @State showTranscript: boolean = false;
   @State items: RecordingItem[] = [];
+  @State tasks: TranscriptionTask[] = [];
   @State selected: RecordingItem | null = null;
   @State transcript: string = '';
   @State gist: string = '';
@@ -26,11 +29,14 @@ struct Index {
   private recorder = new PhoneRecorder();
   private repository?: RecordingRepository;
   private client?: SummaryClient;
+  private queue?: TranscriptionQueue;
 
   aboutToAppear(): void {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.repository = new RecordingRepository(context.filesDir + '/recordings');
     this.client = new SummaryClient(context);
+    this.queue = new TranscriptionQueue(this.repository, this.client);
+    this.queue.onTaskChanged = (task: TranscriptionTask) => this.onTaskChanged(task);
     this.prepare(context);
   }
 
@@ -87,7 +93,7 @@ struct Index {
         Column({ space: 6 }) {
           Text(cardTitle(item)).fontSize(18).fontWeight(FontWeight.Medium).fontColor('#241C16').maxLines(1)
           Text(cardGist(item.summary)).fontSize(14).fontColor('#6B6258').maxLines(2)
-          Text(noteMeta(item)).fontSize(12).fontColor('#A89886')
+          Text(noteMeta(item) + this.taskSuffix(item.id)).fontSize(12).fontColor('#A89886')
         }.alignItems(HorizontalAlign.Start).width('100%').padding(16)
           .backgroundColor('#FFFFFF').borderRadius(16).onClick(() => this.open(item))
       }, (item: RecordingItem) => item.id)
@@ -117,6 +123,16 @@ struct Index {
             .backgroundColor('#FFFFFF').borderRadius(12)
         }, (todo: string, index: number) => `${index}-${todo}`)
       }
+      if (this.taskOf(this.selected!.id) !== null) {
+        Text(taskStatusLabel(this.taskOf(this.selected!.id)) +
+          (this.taskOf(this.selected!.id)!.status === TASK_FAILED ? `：${this.taskOf(this.selected!.id)!.error}` : ''))
+          .fontSize(13).fontColor('#8A7B6B').width('100%')
+      }
+      if (this.transcript.trim().length === 0) {
+        Button(this.taskOf(this.selected!.id)?.status === TASK_FAILED ? '重试转写' : '开始转写')
+          .width('100%').height(44).backgroundColor('#FFFFFF').fontColor('#355C4A')
+          .onClick(() => this.enqueueTranscription(this.selected!.id))
+      }
       Button(this.gist.length > 0 ? '重新提炼' : '提炼观点')
         .width('100%').height(48).backgroundColor('#355C4A').fontColor(Color.White).onClick(() => this.summarize())
       Text(this.showTranscript ? '收起原文' : '查看转写')
@@ -135,6 +151,22 @@ struct Index {
     this.model = config.model;
     this.apiKey = config.apiKey;
     this.items = await this.repository!.list();
+    const loaded: TranscriptionTask[] = [];
+    for (let index = 0; index < this.items.length; index++) {
+      const task = await this.queue!.loadTask(this.items[index].id);
+      if (task !== null) {
+        loaded.push(task);
+      }
+    }
+    this.tasks = loaded;
+    // 重启后自动续跑排队中的任务；已完成任务补回填转写。
+    for (let index = 0; index < loaded.length; index++) {
+      if (loaded[index].status === TASK_QUEUED) {
+        await this.enqueueTranscription(loaded[index].recordingId);
+      } else if (loaded[index].status === TASK_DONE) {
+        await this.applyFinishedTranscript(loaded[index].recordingId);
+      }
+    }
   }
 
   private async toggle(): Promise<void> {
@@ -149,6 +181,7 @@ struct Index {
         const item = await this.repository!.save(capture.pcm, capture.durationMs);
         this.items = await this.repository!.list();
         this.showNote(item);
+        await this.enqueueTranscription(item.id);
         this.recording = false;
         this.status = '录音已保存';
       }
@@ -163,7 +196,8 @@ struct Index {
       const item = await this.repository!.importPhoneRecording(context);
       this.items = await this.repository!.list();
       this.showNote(item);
-      this.status = '已导入手机录音';
+      this.status = '已导入，正在排队转写';
+      await this.enqueueTranscription(item.id);
     } catch (error) {
       this.status = errorMessage(error);
     }
@@ -212,6 +246,76 @@ struct Index {
     this.todos = note.todos;
   }
 
+  private taskOf(id: string): TranscriptionTask | null {
+    for (let index = 0; index < this.tasks.length; index++) {
+      if (this.tasks[index].recordingId === id) {
+        return this.tasks[index];
+      }
+    }
+    return null;
+  }
+
+  private taskSuffix(id: string): string {
+    const label = taskStatusLabel(this.taskOf(id));
+    return label.length > 0 ? `  ${label}` : '';
+  }
+
+  private async enqueueTranscription(id: string): Promise<void> {
+    try {
+      const task = await this.queue!.enqueue(id);
+      this.upsertTask(task);
+      this.status = taskStatusLabel(task);
+    } catch (error) {
+      this.status = errorMessage(error);
+    }
+  }
+
+  private upsertTask(task: TranscriptionTask): void {
+    const next: TranscriptionTask[] = [];
+    let replaced = false;
+    for (let index = 0; index < this.tasks.length; index++) {
+      if (this.tasks[index].recordingId === task.recordingId) {
+        next.push(task);
+        replaced = true;
+      } else {
+        next.push(this.tasks[index]);
+      }
+    }
+    if (!replaced) {
+      next.push(task);
+    }
+    this.tasks = next;
+  }
+
+  private onTaskChanged(task: TranscriptionTask): void {
+    this.upsertTask(task);
+    if (this.selected !== null && this.selected.id === task.recordingId) {
+      this.status = task.status === TASK_FAILED ? task.error : taskStatusLabel(task);
+    }
+    if (task.status === TASK_DONE) {
+      this.applyFinishedTranscript(task.recordingId);
+    }
+  }
+
+  private async applyFinishedTranscript(id: string): Promise<void> {
+    const transcript = await this.queue!.mergedTranscript(id);
+    if (transcript.length === 0) {
+      return;
+    }
+    const items = await this.repository!.list();
+    for (let index = 0; index < items.length; index++) {
+      if (items[index].id === id && items[index].transcript !== transcript) {
+        items[index].transcript = transcript;
+        await this.repository!.update(items[index]);
+      }
+    }
+    this.items = await this.repository!.list();
+    if (this.selected !== null && this.selected.id === id) {
+      this.transcript = transcript;
+      this.status = '转写完成，可以提炼观点';
+    }
+  }
+
   private async summarize(): Promise<void> {
     const current = this.selected;
     if (current === null) {
@@ -220,9 +324,9 @@ struct Index {
     try {
       let transcript = this.transcript.trim();
       if (transcript.length === 0) {
-        this.status = '正在识别录音';
-        transcript = await this.client!.transcribe(await this.repository!.audioPath(current.id));
-        this.transcript = transcript;
+        await this.enqueueTranscription(current.id);
+        this.status = '已加入转写队列，转写完成后点提炼观点';
+        return;
       }
       this.status = '正在提炼观点';
       const summary = await this.client!.summarize(transcript);

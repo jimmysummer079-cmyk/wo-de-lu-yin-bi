@@ -1,3 +1,5 @@
+import { detectAudioFormat, supportedFormatLabels } from './AudioImport';
+
 export interface PcmFormat {
   sampleRate: number;
   channels: number;
@@ -29,17 +31,12 @@ export function encodeWav(pcm: Uint8Array, format: PcmFormat): Uint8Array {
 }
 
 export function audioExtension(bytes: Uint8Array): string {
-  if (bytes.byteLength < 8) {
-    throw new Error('录音文件太短，无法识别格式');
+  const format = detectAudioFormat(bytes);
+  if (format === null) {
+    throw new Error(`认不出这个文件的格式。目前支持 ${supportedFormatLabels()}。` +
+      '如果是 AMR、MP4 视频等格式，请先转成 MP3 或 M4A 再导入。');
   }
-  const head = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
-  const brand = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
-  if (head === 'RIFF') return 'wav';
-  if (head === 'fLaC') return 'flac';
-  if (head === 'OggS') return 'ogg';
-  if (head === 'ID3' || bytes[0] === 0xff) return 'mp3';
-  if (brand === 'ftyp') return 'm4a';
-  throw new Error('暂不支持这种录音格式');
+  return format.extension;
 }
 
 export function decodeWav(bytes: Uint8Array): Uint8Array {

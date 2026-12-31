@@ -1,6 +1,8 @@
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
-import { audioExtension, encodeWav, PcmFormat } from '../common/RecordingFormat';
+import { encodeWav, PcmFormat } from '../common/RecordingFormat';
+import { checkImport } from '../common/AudioImport';
+import { wavDurationSeconds } from '../common/AudioChunking';
 
 export class RecordingItem {
   id: string = '';
@@ -34,7 +36,11 @@ export class RecordingRepository {
     const names = await fs.listFile(this.root);
     const items: RecordingItem[] = [];
     for (const name of names) {
-      items.push(JSON.parse(await readText(`${this.root}/${name}/record.json`)) as RecordingItem);
+      try {
+        items.push(JSON.parse(await readText(`${this.root}/${name}/record.json`)) as RecordingItem);
+      } catch (error) {
+        continue;
+      }
     }
     return items.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
   }
@@ -44,28 +50,56 @@ export class RecordingRepository {
     if (selected.length === 0) {
       throw new Error('没有选择录音');
     }
-    const source = await fs.open(selected[0], fs.OpenMode.READ_ONLY);
-    const stat = await fs.stat(selected[0]);
-    const bytes = new ArrayBuffer(stat.size);
-    await fs.read(source.fd, bytes);
-    await fs.close(source.fd);
-    const extension = audioExtension(new Uint8Array(bytes));
+    const sourcePath = selected[0];
+    const stat = await fs.stat(sourcePath);
+    // 只读文件头做格式校验，避免把长录音整段读进内存；WAV 再读头部算时长。
+    const head = await readHead(sourcePath, 65536);
+    let durationSeconds = -1;
+    const check = checkImport(stat.size, head, durationSeconds);
+    if (check.format !== null && check.format.extension === 'wav') {
+      durationSeconds = wavDurationSeconds(head.byteLength >= stat.size ? head : await readHead(sourcePath, 1048576));
+    }
+    const finalCheck = durationSeconds >= 0 ? checkImport(stat.size, head, durationSeconds) : check;
+    if (!finalCheck.ok || finalCheck.format === null) {
+      throw new Error(finalCheck.message);
+    }
+    const extension = finalCheck.format.extension;
     const id = util.generateRandomUUID();
     const item = new RecordingItem();
     item.id = id;
-    item.title = extension === 'm4a' ? '手机录音 M4A' : '手机录音';
+    item.title = `手机录音 ${finalCheck.format.label}`;
     item.createdAt = new Date().toISOString();
+    item.durationMs = durationSeconds > 0 ? Math.round(durationSeconds * 1000) : 0;
     const directory = `${this.root}/${id}`;
     await fs.mkdir(directory);
-    const target = await fs.open(`${directory}/audio.${extension}`, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY);
-    await fs.write(target.fd, bytes);
-    await fs.close(target.fd);
+    const sourceFile = await fs.open(sourcePath, fs.OpenMode.READ_ONLY);
+    const targetFile = await fs.open(`${directory}/audio.${extension}`,
+      fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    try {
+      await fs.copyFile(sourceFile.fd, targetFile.fd);
+    } finally {
+      await fs.close(sourceFile.fd);
+      await fs.close(targetFile.fd);
+    }
     await this.writeItem(item);
     return item;
   }
 
+  recordingDir(id: string): string {
+    return `${this.root}/${id}`;
+  }
+
+  async readAudioBytes(id: string): Promise<Uint8Array> {
+    return new Uint8Array(await readBytes(await this.audioPath(id)));
+  }
+
+  async audioExtensionOf(id: string): Promise<string> {
+    const path = await this.audioPath(id);
+    return path.substring(path.lastIndexOf('.') + 1);
+  }
+
   async audioPath(id: string): Promise<string> {
-    const names: string[] = ['audio.m4a', 'audio.mp3', 'audio.aac', 'audio.flac', 'audio.ogg', 'audio.wav'];
+    const names: string[] = ['audio.wav', 'audio.mp3', 'audio.aac', 'audio.m4a', 'audio.flac', 'audio.ogg', 'audio.opus', 'audio.aiff'];
     for (let index = 0; index < names.length; index++) {
       const path = `${this.root}/${id}/${names[index]}`;
       try {
@@ -113,4 +147,17 @@ async function readText(path: string): Promise<string> {
 function itemToBytes(item: RecordingItem): Uint8Array {
   const encoder = new util.TextEncoder();
   return encoder.encodeInto(JSON.stringify(item));
+}
+
+async function readHead(path: string, maxBytes: number): Promise<Uint8Array> {
+  const file = await fs.open(path, fs.OpenMode.READ_ONLY);
+  try {
+    const stat = await fs.stat(path);
+    const length = Math.min(stat.size, maxBytes);
+    const buffer = new ArrayBuffer(length);
+    const read = await fs.read(file.fd, buffer);
+    return new Uint8Array(buffer.slice(0, read));
+  } finally {
+    await fs.close(file.fd);
+  }
 }

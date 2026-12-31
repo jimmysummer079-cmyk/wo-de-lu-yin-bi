@@ -1,0 +1,211 @@
+import { fileIo as fs } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
+import { formatByExtension } from '../common/AudioImport';
+import { chunkAudio } from '../common/AudioChunking';
+import {
+  CHUNK_DONE, CHUNK_FAILED, CHUNK_PENDING, CHUNK_RUNNING, TASK_DONE, TASK_FAILED, TASK_QUEUED, TASK_RUNNING,
+  TranscriptionTask, isTaskComplete, mergeTranscripts, newTask, nextPendingChunk, recoverTask,
+  retryDelayMs, shouldAutoRetry
+} from '../common/TranscriptionTask';
+import { RecordingRepository } from './RecordingRepository';
+import { SummaryClient, TranscribeError } from './SummaryClient';
+
+// 转写任务队列：任务落盘在录音目录 task.json，逐个录音顺序处理；
+// 分片逐片转写并落盘进度，失败自动退避重试，已完成片断点续跑不重跑。
+export class TranscriptionQueue {
+  private readonly repository: RecordingRepository;
+  private readonly client: SummaryClient;
+  private processing: boolean = false;
+  private readonly waiting: string[] = [];
+  onTaskChanged: ((task: TranscriptionTask) => void) | null = null;
+
+  constructor(repository: RecordingRepository, client: SummaryClient) {
+    this.repository = repository;
+    this.client = client;
+  }
+
+  async loadTask(recordingId: string): Promise<TranscriptionTask | null> {
+    try {
+      const text = await readTextFile(`${this.repository.recordingDir(recordingId)}/task.json`);
+      return recoverTask(JSON.parse(text) as TranscriptionTask);
+    } catch (error) {
+      return null;
+    }
+  }
+
+  // 入队：没有任务则按分片数建任务；已有任务保留已完成分片（断点续跑）。
+  async enqueue(recordingId: string): Promise<TranscriptionTask> {
+    let task = await this.loadTask(recordingId);
+    if (task === null || task.chunks.length === 0) {
+      const extension = await this.repository.audioExtensionOf(recordingId);
+      const bytes = await this.repository.readAudioBytes(recordingId);
+      const chunks = chunkAudio(extension, bytes);
+      task = newTask(recordingId, chunks.length, new Date().toISOString());
+      await this.saveTask(task);
+    } else if (task.status === TASK_FAILED || task.status === TASK_DONE) {
+      // 手动重试：失败片回到待处理，已完成片保留。
+      for (let index = 0; index < task.chunks.length; index++) {
+        if (task.chunks[index].status === CHUNK_FAILED) {
+          task.chunks[index].status = CHUNK_PENDING;
+          task.chunks[index].attempts = 0;
+          task.chunks[index].error = '';
+        }
+      }
+      task.status = isTaskComplete(task) ? TASK_DONE : TASK_QUEUED;
+      task.error = '';
+      await this.saveTask(task);
+    }
+    if (!this.waiting.includes(recordingId)) {
+      this.waiting.push(recordingId);
+    }
+    this.notify(task);
+    this.pump();
+    return task;
+  }
+
+  private pump(): void {
+    if (this.processing) {
+      return;
+    }
+    const next = this.waiting.shift();
+    if (next === undefined) {
+      return;
+    }
+    this.processing = true;
+    this.process(next).then(() => {
+      this.processing = false;
+      this.pump();
+    }).catch(() => {
+      this.processing = false;
+      this.pump();
+    });
+  }
+
+  private async process(recordingId: string): Promise<void> {
+    try {
+      await this.processInner(recordingId);
+    } catch (error) {
+      // 外层兜底：任何异常都要落失败状态，不能让任务卡在转写中。
+      const message = error instanceof Error ? error.message : '转写失败，可以重试。';
+      const task = await this.loadTask(recordingId);
+      if (task !== null && task.status !== TASK_DONE) {
+        task.status = TASK_FAILED;
+        task.error = message;
+        await this.saveTask(task);
+        this.notify(task);
+      }
+    }
+  }
+
+  private async processInner(recordingId: string): Promise<void> {
+    const task = await this.loadTask(recordingId);
+    if (task === null || isTaskComplete(task)) {
+      if (task !== null && task.status !== TASK_DONE) {
+        task.status = TASK_DONE;
+        await this.saveTask(task);
+        this.notify(task);
+      }
+      return;
+    }
+    const extension = await this.repository.audioExtensionOf(recordingId);
+    const format = formatByExtension(extension);
+    const bytes = await this.repository.readAudioBytes(recordingId);
+    const chunks = chunkAudio(extension, bytes);
+    if (chunks.length !== task.chunks.length) {
+      // 文件被替换等异常：按新分片重建任务，避免片数对不上。
+      const rebuilt = newTask(recordingId, chunks.length, task.createdAt);
+      await this.saveTask(rebuilt);
+      this.waiting.unshift(recordingId);
+      return;
+    }
+    task.status = TASK_RUNNING;
+    task.error = '';
+    await this.saveTask(task);
+    this.notify(task);
+
+    let pending = nextPendingChunk(task);
+    while (pending !== null) {
+      const chunkState = pending;
+      const chunk = chunks[chunkState.index];
+      chunkState.status = CHUNK_RUNNING;
+      chunkState.attempts++;
+      await this.saveTask(task);
+      this.notify(task);
+      try {
+        const fileName = chunks.length > 1 ?
+          `recording-part${chunkState.index + 1}.${extension}` : `recording.${extension}`;
+        const text = await this.client.transcribeBytes(
+          fileName, format === null ? 'application/octet-stream' : format.mime, chunk.bytes);
+        chunkState.status = CHUNK_DONE;
+        chunkState.transcript = text;
+        chunkState.error = '';
+        await this.saveTask(task);
+        this.notify(task);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '转写失败，可以重试。';
+        const retryable = error instanceof TranscribeError ? error.retryable : true;
+        chunkState.error = message;
+        if (shouldAutoRetry(chunkState.attempts, retryable)) {
+          chunkState.status = CHUNK_PENDING;
+          await this.saveTask(task);
+          this.notify(task);
+          await sleep(retryDelayMs(chunkState.attempts));
+        } else {
+          chunkState.status = CHUNK_FAILED;
+          task.status = TASK_FAILED;
+          task.error = message;
+          await this.saveTask(task);
+          this.notify(task);
+          return;
+        }
+      }
+      pending = nextPendingChunk(task);
+    }
+    task.status = TASK_DONE;
+    task.error = '';
+    await this.saveTask(task);
+    this.notify(task);
+  }
+
+  async mergedTranscript(recordingId: string): Promise<string> {
+    const task = await this.loadTask(recordingId);
+    return task === null ? '' : mergeTranscripts(task);
+  }
+
+  private async saveTask(task: TranscriptionTask): Promise<void> {
+    task.updatedAt = new Date().toISOString();
+    const path = `${this.repository.recordingDir(task.recordingId)}/task.json`;
+    const file = await fs.open(path, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    try {
+      const encoder = new util.TextEncoder();
+      await fs.write(file.fd, encoder.encodeInto(JSON.stringify(task)).buffer);
+    } finally {
+      await fs.close(file.fd);
+    }
+  }
+
+  private notify(task: TranscriptionTask): void {
+    if (this.onTaskChanged !== null) {
+      this.onTaskChanged(task);
+    }
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise<void>((resolve: () => void) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function readTextFile(path: string): Promise<string> {
+  const file = await fs.open(path, fs.OpenMode.READ_ONLY);
+  try {
+    const stat = await fs.stat(path);
+    const buffer = new ArrayBuffer(stat.size);
+    await fs.read(file.fd, buffer);
+    const decoder = util.TextDecoder.create('utf-8');
+    return decoder.decodeToString(new Uint8Array(buffer));
+  } finally {
+    await fs.close(file.fd);
+  }
+}
