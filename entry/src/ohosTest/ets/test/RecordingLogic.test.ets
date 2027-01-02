@@ -3,7 +3,7 @@ import { decodeWav, encodeWav } from '../../../main/ets/common/RecordingFormat';
 import { buildSummaryRequest, normalizeNoteFields, parseNoteSummary, readSummary } from '../../../main/ets/common/SummaryProtocol';
 import { NoteSection, OrganizableNote, TodoItem, cleanFillers, clearFolderFromNotes, dailyReview, defaultTemplateId, filterNotes, toggleTodo } from '../../../main/ets/common/NoteOrganization';
 import { checkImport, detectAudioFormat } from '../../../main/ets/common/AudioImport';
-import { chunkAac, chunkMp3, chunkWav, wavDurationSeconds } from '../../../main/ets/common/AudioChunking';
+import { chunkAac, chunkM4a, chunkMp3, chunkWav, m4aDurationSeconds, wavDurationSeconds } from '../../../main/ets/common/AudioChunking';
 import { classifyTranscribeError, mergeSegments, mergeTranscripts, newTask, recoverTask, shouldAutoRetry } from '../../../main/ets/common/TranscriptionTask';
 import { activeSegmentIndex, applyHotwords, buildChapters, editSegmentText, formatTimestamp, parseHotwords, renameSpeaker, segmentsFromText, segmentsToText } from '../../../main/ets/common/Transcript';
 import { readTranscriptResult } from '../../../main/ets/common/SummaryProtocol';
@@ -59,6 +59,34 @@ export default function recordingLogicTest() {
       const aacChunks = chunkAac(aac);
       expect(aacChunks.length >= 1).assertTrue();
       expect(aacChunks[0].durationSeconds <= 480).assertTrue();
+    });
+
+    it('chunksLongM4aBySampleTable', 0, () => {
+      // 30000 个 AAC 样本，每样本 1024/44100 秒，共约 696 秒，须切 2 片。
+      const m4a = syntheticM4a(30000, 100);
+      expect(Math.round(m4aDurationSeconds(m4a))).assertEqual(696);
+      const chunks = chunkM4a(m4a);
+      expect(chunks.length).assertEqual(2);
+      for (let index = 0; index < chunks.length; index++) {
+        expect(chunks[index].extension).assertEqual('m4a');
+        expect(chunks[index].durationSeconds <= 480).assertTrue();
+        expect(chunks[index].bytes.byteLength <= 45 * 1024 * 1024).assertTrue();
+        // 分片是完整 MP4 容器（ftyp 开头），且能再被解析出时长。
+        expect(Math.round(m4aDurationSeconds(chunks[index].bytes)))
+          .assertEqual(Math.round(chunks[index].durationSeconds));
+      }
+      // 短 M4A 原样单片，不重封装。
+      const short = syntheticM4a(100, 100);
+      const shortChunks = chunkM4a(short);
+      expect(shortChunks.length).assertEqual(1);
+      expect(shortChunks[0].bytes.byteLength).assertEqual(short.byteLength);
+      // 长 M4A 导入放行并提示分片（此前整段送 API 被 500 秒/50MB 拒）。
+      const head = new Uint8Array(64);
+      head.set([0, 0, 0, 24], 0);
+      head.set([102, 116, 121, 112, 77, 52, 65, 32], 4); // ftyp + 'M4A '
+      const check = checkImport(79743389, head, 2693.7);
+      expect(check.ok).assertTrue();
+      expect(check.needsChunking).assertTrue();
     });
 
     it('taskQueueRetryAndMerge', 0, () => {
@@ -367,4 +395,59 @@ function backupEntry(path: string, size: number, sha256: string): BackupEntry {
   entry.size = size;
   entry.sha256 = sha256;
   return entry;
+}
+
+function u32beBytes(value: number): number[] {
+  return [(value >>> 24) & 0xff, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff];
+}
+
+function mp4Box(type: string, payload: number[]): number[] {
+  const out: number[] = u32beBytes(8 + payload.length);
+  for (let index = 0; index < 4; index++) {
+    out.push(type.charCodeAt(index) & 0xff);
+  }
+  return out.concat(payload);
+}
+
+function fullMp4Box(type: string, payload: number[]): number[] {
+  return mp4Box(type, [0, 0, 0, 0].concat(payload));
+}
+
+// 最小 AAC M4A：ftyp + mdat(样本) + moov(样本表)，样本内容为填充字节。
+function syntheticM4a(sampleCount: number, sampleSize: number): Uint8Array {
+  const ftyp = mp4Box('ftyp', [77, 52, 65, 32].concat(u32beBytes(0), [77, 52, 65, 32]));
+  const mdatPayload: number[] = [];
+  for (let index = 0; index < sampleCount * sampleSize; index++) {
+    mdatPayload.push(0x11);
+  }
+  const mdat = mp4Box('mdat', mdatPayload);
+  const asc: number[] = [0x12, 0x10]; // AAC LC, 44100Hz, 双声道
+  const esds = fullMp4Box('esds', [0x03, 22, 0, 1, 0, 0x04, 15, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0x05, 2].concat(asc, [0x06, 1, 2]));
+  const mp4aPayload: number[] = [];
+  for (let index = 0; index < 28; index++) {
+    mp4aPayload.push(0);
+  }
+  mp4aPayload[17] = 2; // 声道数
+  mp4aPayload[24] = 0xac; // 采样率 44100（16.16 定点高位）
+  mp4aPayload[25] = 0x44;
+  const stsd = fullMp4Box('stsd', u32beBytes(1).concat(mp4Box('mp4a', mp4aPayload.concat(esds))));
+  const stts = fullMp4Box('stts', u32beBytes(1).concat(u32beBytes(sampleCount), u32beBytes(1024)));
+  const stsc = fullMp4Box('stsc', u32beBytes(1).concat(u32beBytes(1), u32beBytes(sampleCount), u32beBytes(1)));
+  const stszPayload: number[] = u32beBytes(0).concat(u32beBytes(sampleCount));
+  for (let index = 0; index < sampleCount; index++) {
+    stszPayload.push.apply(stszPayload, u32beBytes(sampleSize));
+  }
+  const stsz = fullMp4Box('stsz', stszPayload);
+  const stco = fullMp4Box('stco', u32beBytes(1).concat(u32beBytes(ftyp.length + 8)));
+  const stbl = mp4Box('stbl', stsd.concat(stts, stsc, stsz, stco));
+  const minf = mp4Box('minf', stbl);
+  const mdhd = fullMp4Box('mdhd', u32beBytes(0).concat(u32beBytes(0), u32beBytes(44100),
+    u32beBytes(sampleCount * 1024), [0x55, 0xc4, 0, 0]));
+  const mdia = mp4Box('mdia', mdhd.concat(minf));
+  const trak = mp4Box('trak', mdia);
+  const mvhd = fullMp4Box('mvhd', u32beBytes(0).concat(u32beBytes(0), u32beBytes(1000),
+    u32beBytes(Math.round(sampleCount * 1024 * 1000 / 44100))));
+  const moov = mp4Box('moov', mvhd.concat(trak));
+  return new Uint8Array(ftyp.concat(mdat, moov));
 }

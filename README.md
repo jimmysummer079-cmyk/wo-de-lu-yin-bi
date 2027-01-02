@@ -11,7 +11,7 @@
 - 文字速记：首页直接打字保存，与录音共用同一笔记模型，可提炼观点、导出与分享。
 - 笔记详情可导出 Markdown（系统保存选择器选位置）或经系统分享面板分享纯文本。
 - 通过系统音频选择器导入手机录音，支持 WAV、MP3、AAC、M4A、FLAC、OGG、Opus、AIFF（与 MiniMax asr-1.0 官方清单一致）；导入时校验格式与大小，不支持的格式会说明原因和处理办法。
-- 长录音分片转写：WAV 按 PCM、MP3/AAC 按帧边界切成每片不超过 480 秒 / 45MB，逐片转写后按序合并。
+- 长录音分片转写：WAV 按 PCM、MP3/AAC 按帧边界、M4A 按 AAC 样本表切成每片不超过 480 秒 / 45MB（M4A 分片重封装为带明确时长的 MP4 容器），逐片转写后按序合并。
 - 转写任务队列：任务落盘，状态为排队 / 转写中 / 失败可重试 / 完成，显示分片进度；失败自动退避重试（封顶 3 次），也可手动重试，已完成分片断点续跑不重跑。
 - MiniMax `asr-1.0` 语音识别，再调用文本模型提炼笔记。
 - 笔记卡片展示标题、一句话结论、观点、待办；转写默认收起。
@@ -47,7 +47,7 @@ hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-dae
 
 ## 当前限制
 
-- 服务端单次语音识别限制以 MiniMax 当前文档为准（时长 500 秒、大小 50MB）。WAV/MP3/AAC 长录音已实现客户端分片；M4A/FLAC/OGG/Opus/AIFF 容器格式暂不能在 ArkTS 层安全分片（鸿蒙音频解码为 C API），超限时导入会拦截并提示转成 MP3/AAC/WAV，原生解码分片为后续工作。
+- 服务端单次语音识别限制以 MiniMax 当前文档为准（时长 500 秒、大小 50MB）。WAV/MP3/AAC/M4A（AAC 编码）长录音已实现客户端分片；FLAC/OGG/Opus/AIFF 及非 AAC 的 M4A（如 ALAC）暂不能在 ArkTS 层安全分片，超限时导入会拦截并提示转成 MP3/AAC/WAV，原生解码分片为后续工作。
 - API Key 保存在系统安全存储 AssetStore（首次解锁后可访问、不跨设备同步），旧版 Preferences 明文 key 首次读取时自动迁移并删除。
 - 数据安全：record.json / task.json 原子写（临时文件 + rename）并保留 .bak；损坏文件先尝试 .bak 恢复，恢复不了隔离改名保留现场。
 - 备份：设置区可创建/校验备份，manifest 记录相对路径、大小与 SHA-256，校验逐项核对；备份不包含 API Key 和模型配置。

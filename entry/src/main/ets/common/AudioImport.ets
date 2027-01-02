@@ -7,7 +7,7 @@ export const MAX_TRANSCRIBE_SECONDS: number = 500;
 // 分片目标留安全边际，避免贴着上限被服务端拒。
 export const CHUNK_TARGET_BYTES: number = 45 * 1024 * 1024;
 export const CHUNK_TARGET_SECONDS: number = 480;
-// 导入总上限：可分片格式（wav/mp3/aac）允许长录音导入后分片转写；
+// 导入总上限：可分片格式（wav/mp3/aac/m4a）允许长录音导入后分片转写；
 // 不可分片的容器格式超过单次上限在导入时就拦下并说明。
 export const MAX_IMPORT_BYTES: number = 128 * 1024 * 1024;
 
@@ -15,7 +15,7 @@ export class AudioFormatInfo {
   extension: string = '';
   mime: string = '';
   label: string = '';
-  // 是否能在客户端安全分片（wav 按 PCM、mp3/aac 按帧边界）。
+  // 是否能在客户端安全分片（wav 按 PCM、mp3/aac 按帧边界、m4a 按 AAC 样本表）。
   chunkable: boolean = false;
 }
 
@@ -23,7 +23,7 @@ const FORMATS: AudioFormatInfo[] = [
   formatOf('wav', 'audio/wav', 'WAV', true),
   formatOf('mp3', 'audio/mpeg', 'MP3', true),
   formatOf('aac', 'audio/aac', 'AAC', true),
-  formatOf('m4a', 'audio/mp4', 'M4A', false),
+  formatOf('m4a', 'audio/mp4', 'M4A', true),
   formatOf('flac', 'audio/flac', 'FLAC', false),
   formatOf('ogg', 'audio/ogg', 'OGG', false),
   formatOf('opus', 'audio/opus', 'Opus', false),

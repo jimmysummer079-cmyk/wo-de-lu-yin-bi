@@ -131,11 +131,11 @@ export function classifyTranscribeError(statusCode: number, detail: string): Cla
     result.message = '接口密钥无效或没有权限，在模型配置里检查 API Key 后重试。';
     result.retryable = false;
   } else if (statusCode === 413) {
-    result.message = '这段音频超过服务端大小上限（50MB）。可以转成 MP3/AAC 再导入，长录音会自动分片。';
+    result.message = '这段音频超过服务端大小上限（50MB）。长录音会自动分片，点重试再试；仍失败可以转成 MP3/AAC 再导入。';
     result.retryable = false;
   } else if (statusCode === 400) {
     result.message = '服务端不接受这段音频，可能是时长超过 500 秒或格式不受支持。' +
-      '长录音请转成 MP3、AAC 或 WAV 导入，会自动分片转写。' +
+      '长录音会自动分片转写，点重试再试；仍失败可以转成 MP3、AAC 或 WAV 再导入。' +
       (text.length > 0 ? `（服务端说明：${text}）` : '');
     result.retryable = false;
   } else if (statusCode === 429) {

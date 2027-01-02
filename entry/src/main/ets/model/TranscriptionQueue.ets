@@ -1,4 +1,4 @@
-import { formatByExtension } from '../common/AudioImport';
+import { CHUNK_TARGET_BYTES, CHUNK_TARGET_SECONDS, formatByExtension } from '../common/AudioImport';
 import { chunkAudio } from '../common/AudioChunking';
 import {
   CHUNK_DONE, CHUNK_FAILED, CHUNK_PENDING, CHUNK_RUNNING, TASK_DONE, TASK_FAILED, TASK_QUEUED, TASK_RUNNING,
@@ -109,7 +109,6 @@ export class TranscriptionQueue {
       return;
     }
     const extension = await this.repository.audioExtensionOf(recordingId);
-    const format = formatByExtension(extension);
     const bytes = await this.repository.readAudioBytes(recordingId);
     const chunks = chunkAudio(extension, bytes);
     if (chunks.length !== task.chunks.length) {
@@ -133,10 +132,19 @@ export class TranscriptionQueue {
       await this.saveTask(task);
       this.notify(task);
       try {
+        // 分片后格式可能变（M4A 长录音重封装分片），按片自己的扩展名送。
+        const chunkExtension = chunk.extension.length > 0 ? chunk.extension : extension;
+        const chunkFormat = formatByExtension(chunkExtension);
+        // 最后一道闸：超限的片绝不整段送 API（服务端必拒），直接报人话错误。
+        if (chunk.bytes.byteLength > CHUNK_TARGET_BYTES ||
+          chunk.durationSeconds > CHUNK_TARGET_SECONDS) {
+          throw new Error('这段录音没能切到单次转写上限以内（480 秒 / 45MB），' +
+            '可以先转成 MP3、AAC 或 WAV 再导入。');
+        }
         const fileName = chunks.length > 1 ?
-          `recording-part${chunkState.index + 1}.${extension}` : `recording.${extension}`;
+          `recording-part${chunkState.index + 1}.${chunkExtension}` : `recording.${chunkExtension}`;
         const detailed = await this.client.transcribeDetailed(
-          fileName, format === null ? 'application/octet-stream' : format.mime, chunk.bytes);
+          fileName, chunkFormat === null ? 'application/octet-stream' : chunkFormat.mime, chunk.bytes);
         chunkState.status = CHUNK_DONE;
         chunkState.transcript = detailed.text;
         chunkState.segments = detailed.segments;

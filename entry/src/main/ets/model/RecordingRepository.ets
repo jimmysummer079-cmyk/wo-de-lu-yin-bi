@@ -1,8 +1,8 @@
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { encodeWav, PcmFormat } from '../common/RecordingFormat';
-import { checkImport } from '../common/AudioImport';
-import { wavDurationSeconds } from '../common/AudioChunking';
+import { CHUNK_TARGET_BYTES, CHUNK_TARGET_SECONDS, checkImport } from '../common/AudioImport';
+import { m4aInfo, mp4DurationSeconds, wavDurationSeconds } from '../common/AudioChunking';
 import { NoteFolder, NoteSection, OrganizableNote, TodoItem, clearFolderFromNotes } from '../common/NoteOrganization';
 import { normalizeNoteFields } from '../common/SummaryProtocol';
 import { ExportNote, quickNoteTitle } from '../common/NoteExport';
@@ -120,6 +120,26 @@ export class RecordingRepository {
     const check = checkImport(stat.size, head, durationSeconds);
     if (check.format !== null && check.format.extension === 'wav') {
       durationSeconds = wavDurationSeconds(head.byteLength >= stat.size ? head : await readHead(sourcePath, 1048576));
+    }
+    if (check.format !== null && check.format.extension === 'm4a') {
+      // moov 常在文件尾：按顶层 box 头定位只读 moov，拿到时长并确认是可分片的 AAC，
+      // 长录音导入时就知道要分几片，而不是转写时整段被服务端拒。
+      const moov = await readMoov(sourcePath, stat.size);
+      if (moov !== null) {
+        durationSeconds = mp4DurationSeconds(moov);
+        const info = m4aInfo(moov);
+        if (info !== null && durationSeconds < 0) {
+          durationSeconds = info.durationSeconds;
+        }
+        if (info === null &&
+          (stat.size > CHUNK_TARGET_BYTES || durationSeconds > CHUNK_TARGET_SECONDS)) {
+          throw new Error('这段 M4A 不是常见的 AAC 编码，长录音没法在应用内分片。' +
+            '可以先转成 MP3、AAC 或 WAV 再导入。');
+        }
+      } else if (stat.size > CHUNK_TARGET_BYTES) {
+        throw new Error('这段 M4A 的结构不完整或为分片 MP4，长录音没法在应用内分片。' +
+          '可以先转成 MP3、AAC 或 WAV 再导入。');
+      }
     }
     const finalCheck = durationSeconds >= 0 ? checkImport(stat.size, head, durationSeconds) : check;
     if (!finalCheck.ok || finalCheck.format === null) {
@@ -297,6 +317,49 @@ async function readHead(path: string, maxBytes: number): Promise<Uint8Array> {
     const buffer = new ArrayBuffer(length);
     const read = await fs.read(file.fd, buffer);
     return new Uint8Array(buffer.slice(0, read));
+  } finally {
+    await fs.close(file.fd);
+  }
+}
+
+// 按顶层 box 头走一遍文件，只把 moov 读进内存（样本表，远小于音频数据）。
+async function readMoov(path: string, fileSize: number): Promise<Uint8Array | null> {
+  const file = await fs.open(path, fs.OpenMode.READ_ONLY);
+  try {
+    let offset = 0;
+    while (offset + 8 <= fileSize) {
+      const headerBuffer = new ArrayBuffer(16);
+      const headerRead = await fs.read(file.fd, headerBuffer, { offset: offset });
+      if (headerRead < 8) {
+        return null;
+      }
+      const header = new Uint8Array(headerBuffer);
+      let size = ((header[0] << 24) | (header[1] << 16) | (header[2] << 8) | header[3]) >>> 0;
+      const type = String.fromCharCode(header[4], header[5], header[6], header[7]);
+      if (size === 1) {
+        if (headerRead < 16) {
+          return null;
+        }
+        size = (((header[8] << 24) | (header[9] << 16) | (header[10] << 8) | header[11]) >>> 0) *
+          4294967296 +
+          (((header[12] << 24) | (header[13] << 16) | (header[14] << 8) | header[15]) >>> 0);
+      } else if (size === 0) {
+        size = fileSize - offset;
+      }
+      if (size < 8 || offset + size > fileSize) {
+        return null;
+      }
+      if (type === 'moov') {
+        if (size > 64 * 1024 * 1024) {
+          return null;
+        }
+        const buffer = new ArrayBuffer(size);
+        const read = await fs.read(file.fd, buffer, { offset: offset });
+        return read === size ? new Uint8Array(buffer) : null;
+      }
+      offset += size;
+    }
+    return null;
   } finally {
     await fs.close(file.fd);
   }
