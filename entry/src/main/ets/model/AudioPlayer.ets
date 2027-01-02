@@ -96,7 +96,12 @@ export class AudioPlayer {
         } else {
           player.url = path;
         }
+        // 设 fdSrc/url 后状态从 idle 异步转 initialized，prepare 只接受
+        // stopped/initialized；不等状态就调 prepare 真机直接报错
+        // "The current state is idle"。先等 initialized 再 prepare。
+        await waitForState(player, ['initialized', 'stopped'], 10000);
         await withTimeout(player.prepare(), 20000, '录音加载超时');
+        await waitForState(player, ['prepared', 'playing', 'paused'], 10000);
         this.player = player;
         this.loadedPath = path;
         if (this.speed !== 1) {
@@ -132,6 +137,26 @@ export class AudioPlayer {
       }
     });
   }
+}
+
+function waitForState(player: media.AVPlayer, targets: string[], timeoutMs: number): Promise<void> {
+  if (targets.includes(player.state)) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve: () => void, reject: (error: Error) => void) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`播放器状态等待超时（当前 ${player.state}）`));
+    }, timeoutMs);
+    player.on('stateChange', (state: string) => {
+      if (targets.includes(state)) {
+        clearTimeout(timer);
+        resolve();
+      } else if (state === 'error') {
+        clearTimeout(timer);
+        reject(new Error('播放器加载出错'));
+      }
+    });
+  });
 }
 
 function withTimeout(promise: Promise<void>, timeoutMs: number, message: string): Promise<void> {

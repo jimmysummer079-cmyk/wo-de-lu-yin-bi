@@ -299,6 +299,7 @@ class M4aTrack {
   channels: number = 0;
   profile: number = 1; // ADTS profile：AAC LC=1
   samplingIndex: number = 4; // 44100
+  frameSeconds: number = 0; // 每帧真实秒数（HE-AAC/SBR 一帧输出 2048 样本）
   sampleSizes: number[] = [];
   sampleDurations: number[] = []; // 每样本时长（timescale 单位）
   chunkOffsets: number[] = [];
@@ -524,6 +525,7 @@ function parseStsd(bytes: Uint8Array, tables: Mp4Box[], track: M4aTrack): boolea
     track.channels = readUint16BE(bytes, entry.contentStart + 16);
     track.sampleRate = readUint32BE(bytes, entry.contentStart + 24) >> 16;
   }
+  const entryRate = track.sampleRate;
   const entryChildren = childBoxes(bytes, entry.contentStart + 28, entry.end);
   const esds = findBox(entryChildren, 'esds');
   if (esds !== null) {
@@ -547,6 +549,27 @@ function parseStsd(bytes: Uint8Array, tables: Mp4Box[], track: M4aTrack): boolea
       const channelConfig = reader.read(4);
       if (channelConfig > 0) {
         track.channels = channelConfig;
+      }
+      // HE-AAC/SBR：一帧输出 2048 样本。显式 SBR（objectType 5/29）ASC
+      // 后面跟扩展采样率（输出率）；隐式 SBR 的 mp4a 条目采样率是
+      // ASC 输出率的一半。mdhd/stts/mvhd 可能按输出率写 1024，
+      // 算出来只有真实时长一半（真机 45 分钟显示 21 分钟、只切 3 片），
+      // 故按帧真实秒数兜底校准。
+      if (objectType === 5 || objectType === 29) {
+        const extIndex = reader.read(4);
+        let outputRate = track.sampleRate * 2;
+        if (extIndex === 15) {
+          outputRate = reader.read(24);
+        } else if (extIndex < AAC_SAMPLE_RATES.length && AAC_SAMPLE_RATES[extIndex] > 0) {
+          outputRate = AAC_SAMPLE_RATES[extIndex];
+        }
+        if (outputRate > 0) {
+          track.frameSeconds = 2048 / outputRate;
+        }
+      } else if (entryRate > 0 && track.sampleRate === entryRate * 2) {
+        track.frameSeconds = 2048 / track.sampleRate;
+      } else if (track.sampleRate > 0) {
+        track.frameSeconds = 1024 / track.sampleRate;
       }
       // ADTS profile = objectType-1；HE-AAC(SBR=5/PS=29) 在 ADTS 里按 LC 标，
       // 解码端靠隐式 SBR 识别。无法用 ADTS 表达的类型直接判不可分片。
@@ -686,7 +709,9 @@ export function m4aInfo(bytes: Uint8Array): M4aInfo | null {
   // 只切 3 片、每片实际约 900 秒），容器时长是服务端与播放器认的真值。
   const sampleSeconds = units / track.timescale;
   const containerSeconds = mp4DurationSeconds(bytes);
-  info.durationSeconds = containerSeconds > sampleSeconds ? containerSeconds : sampleSeconds;
+  const frameSeconds = track.frameSeconds > 0 ?
+    track.frameSeconds * track.sampleSizes.length : 0;
+  info.durationSeconds = Math.max(sampleSeconds, containerSeconds, frameSeconds);
   info.sampleRate = track.sampleRate;
   info.channels = track.channels;
   info.sampleCount = track.sampleSizes.length;
@@ -724,9 +749,12 @@ export function chunkM4a(bytes: Uint8Array): AudioChunk[] {
   // 样本表时长与容器时长不一致时按容器校准每样本秒数再分组，
   // 否则每片实际时长可能远超 500 秒上限被服务端拒（真机 3 片即此因）。
   const containerSeconds = mp4DurationSeconds(bytes);
-  const durationScale = containerSeconds > 0 && sampleSeconds > 0 &&
-    (containerSeconds / sampleSeconds > 1.05 || containerSeconds / sampleSeconds < 0.95) ?
-    containerSeconds / sampleSeconds : 1;
+  const frameSeconds = track.frameSeconds > 0 ?
+    track.frameSeconds * track.sampleSizes.length : 0;
+  const effectiveSeconds = Math.max(containerSeconds, frameSeconds);
+  const durationScale = effectiveSeconds > 0 && sampleSeconds > 0 &&
+    (effectiveSeconds / sampleSeconds > 1.05 || effectiveSeconds / sampleSeconds < 0.95) ?
+    effectiveSeconds / sampleSeconds : 1;
   const totalSeconds = sampleSeconds * durationScale;
   if (totalSeconds <= CHUNK_TARGET_SECONDS && bytes.byteLength <= CHUNK_TARGET_BYTES) {
     const chunk = new AudioChunk();

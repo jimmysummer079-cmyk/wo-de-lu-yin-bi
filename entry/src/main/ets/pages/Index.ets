@@ -153,24 +153,7 @@ struct Index {
         Button('保存速记').width('100%').height(44)
           .backgroundColor('#355C4A').fontColor(Color.White).onClick(() => this.saveQuickNote())
       }
-      Text(this.showSettings ? '收起模型配置' : '模型配置')
-        .fontSize(13).fontColor('#6B6258').onClick(() => this.showSettings = !this.showSettings)
-      if (this.showSettings) {
-        TextInput({ text: this.endpoint, placeholder: '模型接口地址' }).onChange((value: string) => this.endpoint = value)
-        TextInput({ text: this.model, placeholder: '模型名称' }).onChange((value: string) => this.model = value)
-        TextInput({ text: this.apiKey, placeholder: '接口密钥' }).type(InputType.Password).onChange((value: string) => this.apiKey = value)
-        Text('热词词表：一行一个专有名词；纠错写「误写=正词」，如 鸿蒙录音笔、闪念贝壳').fontSize(12).fontColor('#8A7B6B').width('100%')
-        TextArea({ text: this.hotwords, placeholder: '热词，一行一个' }).height(80)
-          .onChange((value: string) => this.hotwords = value)
-        Button('保存模型配置').width('100%').backgroundColor('#355C4A').fontColor(Color.White).onClick(() => this.saveConfig())
-        Text(PRIVACY_TEXT).fontSize(12).fontColor('#8A7B6B').width('100%')
-        Row({ space: 12 }) {
-          Button('创建备份').layoutWeight(1).backgroundColor('#FFFFFF').fontColor('#355C4A')
-            .onClick(() => this.createBackup())
-          Button('校验备份').layoutWeight(1).backgroundColor('#FFFFFF').fontColor('#355C4A')
-            .onClick(() => this.verifyBackup())
-        }.width('100%')
-      }
+      this.modelSettings()
       this.dailyReviewCard()
       TextInput({ text: this.searchQuery, placeholder: '搜索标题、摘要、正文、标签' })
         .onChange((value: string) => this.searchQuery = value)
@@ -229,6 +212,32 @@ struct Index {
         }
         }.width('100%').alignItems(VerticalAlign.Center)
       }, (item: RecordingItem) => item.id)
+    }.width('100%')
+  }
+
+  @Builder
+  modelSettings() {
+    Column({ space: 10 }) {
+      Text(this.showSettings ? '收起模型配置' :
+        (this.apiKey.length > 0 ? '模型配置（已配置）' : '模型配置（未配置密钥，转写前先填）'))
+        .fontSize(14).fontColor('#355C4A').width('100%')
+        .onClick(() => this.showSettings = !this.showSettings)
+      if (this.showSettings) {
+        TextInput({ text: this.endpoint, placeholder: '模型接口地址' }).onChange((value: string) => this.endpoint = value)
+        TextInput({ text: this.model, placeholder: '模型名称' }).onChange((value: string) => this.model = value)
+        TextInput({ text: this.apiKey, placeholder: '接口密钥（留空不改已保存的）' }).type(InputType.Password).onChange((value: string) => this.apiKey = value)
+        Text('热词词表：一行一个专有名词；纠错写「误写=正词」，如 鸿蒙录音笔、闪念贝壳').fontSize(12).fontColor('#8A7B6B').width('100%')
+        TextArea({ text: this.hotwords, placeholder: '热词，一行一个' }).height(80)
+          .onChange((value: string) => this.hotwords = value)
+        Button('保存模型配置').width('100%').backgroundColor('#355C4A').fontColor(Color.White).onClick(() => this.saveConfig())
+        Text(PRIVACY_TEXT).fontSize(12).fontColor('#8A7B6B').width('100%')
+        Row({ space: 12 }) {
+          Button('创建备份').layoutWeight(1).backgroundColor('#FFFFFF').fontColor('#355C4A')
+            .onClick(() => this.createBackup())
+          Button('校验备份').layoutWeight(1).backgroundColor('#FFFFFF').fontColor('#355C4A')
+            .onClick(() => this.verifyBackup())
+        }.width('100%')
+      }
     }.width('100%')
   }
 
@@ -311,6 +320,7 @@ struct Index {
           (this.taskOf(this.selected!.id)!.status === TASK_FAILED ? `：${this.taskOf(this.selected!.id)!.error}` : ''))
           .fontSize(13).fontColor('#8A7B6B').width('100%')
       }
+      this.modelSettings()
       if (this.selected!.source !== 'text' && this.transcript.trim().length === 0) {
         Button(this.taskOf(this.selected!.id)?.status === TASK_FAILED ? '重试转写' : '开始转写')
           .width('100%').height(44).backgroundColor('#FFFFFF').fontColor('#355C4A')
@@ -741,9 +751,9 @@ struct Index {
     this.showNote(item);
     this.status = item.summary.length > 0 ? '已打开笔记' : '还没有提炼';
     // 旧版导入时长为 0 的录音，打开时补探真值并落盘，播放条显示总时长。
-    if (item.source !== 'text' && item.durationMs <= 0 && this.repository !== undefined) {
+    if (item.source !== 'text' && this.repository !== undefined) {
       const probed = await this.repository.probeDurationMs(item.id);
-      if (probed > 0) {
+      if (probed > 0 && Math.abs(probed - item.durationMs) > 2000) {
         item.durationMs = probed;
         if (this.selected !== null && this.selected.id === item.id) {
           this.playDurationMs = probed;
@@ -965,6 +975,12 @@ struct Index {
 
   private async enqueueTranscription(id: string): Promise<void> {
     try {
+      const config = await this.client!.load();
+      if (!config.endpoint || !config.apiKey) {
+        this.showSettings = true;
+        this.status = '还没配置模型密钥，先在下面填好接口地址和 API Key 保存，再开始转写';
+        return;
+      }
       const task = await this.queue!.enqueue(id);
       this.upsertTask(task);
       this.status = taskStatusLabel(task);

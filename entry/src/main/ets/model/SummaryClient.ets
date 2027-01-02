@@ -52,9 +52,9 @@ export class SummaryClient {
     await store.flush();
     if (config.apiKey.length > 0) {
       await writeKeyToAssetStore(config.apiKey);
-    } else {
-      await removeKeyFromAssetStore();
     }
+    // 密钥留空 = 不改已保存的。以前留空保存会删掉 AssetStore 里的
+    // Key，界面上看起来像「模型配置能力没了、转写不了」。
   }
 
   // 热词词表（个性化词库）：一行一个，纠错写「误写=正词」，存 Preferences。
