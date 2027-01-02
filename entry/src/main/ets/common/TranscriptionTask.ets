@@ -15,6 +15,8 @@ export const CHUNK_DONE: string = 'done';
 
 // 自动重试封顶次数（不含首次）；之后转失败可手动重试。
 export const MAX_AUTO_RETRIES: number = 3;
+// 429 限流单独放宽：等得久、试得多，真机曾 2/5/15 秒快重试 4 次全撞限流后失败。
+export const MAX_RATE_LIMIT_RETRIES: number = 8;
 
 export class ChunkState {
   index: number = 0;
@@ -100,8 +102,16 @@ export function mergeTranscripts(task: TranscriptionTask): string {
   return parts.join('\n');
 }
 
-// 退避：2s、5s、15s，封顶后不再自动重试。
-export function retryDelayMs(attempt: number): number {
+// 退避：普通错误 2s、5s、15s；429 限流 30s 起翻倍封顶 5 分钟，
+// 服务端给了 Retry-After 就按它等（取大者），避免越重试越撞限流。
+export function retryDelayMs(attempt: number, statusCode: number = 0, retryAfterMs: number = 0): number {
+  if (statusCode === 429) {
+    let delay = 30000;
+    for (let index = 1; index < attempt && delay < 300000; index++) {
+      delay = Math.min(300000, delay * 2);
+    }
+    return Math.max(delay, retryAfterMs);
+  }
   if (attempt <= 1) {
     return 2000;
   }
@@ -111,8 +121,11 @@ export function retryDelayMs(attempt: number): number {
   return 15000;
 }
 
-export function shouldAutoRetry(attempts: number, retryable: boolean): boolean {
-  return retryable && attempts <= MAX_AUTO_RETRIES;
+export function shouldAutoRetry(attempts: number, retryable: boolean, statusCode: number = 0): boolean {
+  if (!retryable) {
+    return false;
+  }
+  return attempts <= (statusCode === 429 ? MAX_RATE_LIMIT_RETRIES : MAX_AUTO_RETRIES);
 }
 
 export class ClassifiedError {
@@ -139,7 +152,8 @@ export function classifyTranscribeError(statusCode: number, detail: string): Cla
       (text.length > 0 ? `（服务端说明：${text}）` : '');
     result.retryable = false;
   } else if (statusCode === 429) {
-    result.message = '请求太频繁或额度受限，稍后再重试。';
+    result.message = '请求太频繁或额度受限，正在自动等待后重试。' +
+      (text.length > 0 ? `（服务端说明：${text}）` : '');
     result.retryable = true;
   } else if (statusCode >= 500) {
     result.message = `转写服务暂时不可用（${statusCode}），稍后会自动重试。`;
@@ -161,7 +175,8 @@ export function taskStatusLabel(task: TranscriptionTask | null): string {
     return total > 1 ? `排队中（${done}/${total} 段已完成）` : '排队中';
   }
   if (task.status === TASK_RUNNING) {
-    return total > 1 ? `转写中 ${done}/${total} 段` : '转写中';
+    const base = total > 1 ? `转写中 ${done}/${total} 段` : '转写中';
+    return task.error.length > 0 ? `${base}：${task.error}` : base;
   }
   if (task.status === TASK_FAILED) {
     return total > 1 ? `转写失败（已完成 ${done}/${total} 段，可重试）` : '转写失败，可重试';

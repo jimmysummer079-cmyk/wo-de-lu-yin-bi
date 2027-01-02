@@ -32,6 +32,8 @@ struct Index {
   @State playPositionMs: number = 0;
   @State playDurationMs: number = 0;
   @State playSpeed: number = 1;
+  @State playLoadingId: string = '';
+  @State playStatus: string = '';
   @State confirmDelete: boolean = false;
   @State status: string = '准备录音';
   @State endpoint: string = '';
@@ -470,8 +472,10 @@ struct Index {
   playerBar() {
     Column({ space: 8 }) {
       Row({ space: 12 }) {
-        Button(this.playingId === this.selected!.id ? '⏸ 暂停' : '▶ 播放')
+        Button(this.playLoadingId === this.selected!.id ? '加载中…' :
+            (this.playingId === this.selected!.id ? '⏸ 暂停' : '▶ 播放'))
           .height(44).backgroundColor('#355C4A').fontColor(Color.White)
+          .enabled(this.playLoadingId !== this.selected!.id)
           .onClick(() => this.toggleDetailPlay())
         Text(`${formatTimestamp(this.playingId === this.selected!.id || this.playPositionMs > 0 ?
             this.playPositionMs : 0)} / ${formatTimestamp(this.detailDurationMs())}`)
@@ -485,6 +489,9 @@ struct Index {
         max: Math.max(this.detailDurationMs(), 1),
         step: 1000
       }).width('100%').onChange((value: number) => this.seekPlayback(value))
+      if (this.playStatus.length > 0) {
+        Text(this.playStatus).fontSize(13).fontColor('#B04A3A').width('100%')
+      }
       if (this.selected!.markersMs.length > 0) {
         Scroll() {
           Row({ space: 8 }) {
@@ -499,7 +506,7 @@ struct Index {
   }
 
   private detailDurationMs(): number {
-    if (this.playDurationMs > 0 && this.player.loadedFilePath() === this.audioPath) {
+    if (this.playDurationMs > 0) {
       return this.playDurationMs;
     }
     return this.selected !== null ? this.selected.durationMs : 0;
@@ -516,33 +523,57 @@ struct Index {
   }
 
   private async togglePlayItem(item: RecordingItem, fromDetail: boolean): Promise<void> {
+    if (this.playLoadingId === item.id) {
+      return;
+    }
     try {
       if (this.playingId === item.id) {
         await this.player.pause();
         this.playingId = '';
         return;
       }
+      this.playLoadingId = item.id;
+      this.playStatus = '';
       const path = await this.repository!.audioPath(item.id);
       const resumeAt = this.player.loadedFilePath() === path ? this.playPositionMs : 0;
       this.player.onPosition = (time: number) => {
         this.playPositionMs = time;
-        this.playDurationMs = this.player.durationMs();
+        const duration = this.player.durationMs();
+        if (duration > 0) {
+          this.playDurationMs = duration;
+        }
       };
       this.player.onEnded = () => {
         this.playingId = '';
         this.playPositionMs = 0;
       };
-      await this.player.setSpeed(this.playSpeed);
+      this.player.onError = (message: string) => {
+        this.playingId = '';
+        this.playStatus = message;
+        this.status = message;
+      };
+      await this.player.setSpeed(this.playSpeed).catch(() => undefined);
       await this.player.playFrom(path, resumeAt);
       this.playingId = item.id;
       this.loadedId = item.id;
-      this.playDurationMs = this.player.durationMs();
+      const duration = this.player.durationMs();
+      if (duration > 0) {
+        this.playDurationMs = duration;
+        if (item.durationMs <= 0) {
+          item.durationMs = duration;
+          await this.repository!.update(item).catch(() => undefined);
+        }
+      }
       if (fromDetail) {
         this.audioPath = path;
       }
     } catch (error) {
       this.playingId = '';
-      this.status = '播放失败，录音文件可能已损坏';
+      // 失败原因直接显示在播放条下，不再点了没反应又不知道为什么。
+      this.playStatus = `播放失败：${errorMessage(error)}`;
+      this.status = this.playStatus;
+    } finally {
+      this.playLoadingId = '';
     }
   }
 
@@ -709,6 +740,17 @@ struct Index {
   private async open(item: RecordingItem): Promise<void> {
     this.showNote(item);
     this.status = item.summary.length > 0 ? '已打开笔记' : '还没有提炼';
+    // 旧版导入时长为 0 的录音，打开时补探真值并落盘，播放条显示总时长。
+    if (item.source !== 'text' && item.durationMs <= 0 && this.repository !== undefined) {
+      const probed = await this.repository.probeDurationMs(item.id);
+      if (probed > 0) {
+        item.durationMs = probed;
+        if (this.selected !== null && this.selected.id === item.id) {
+          this.playDurationMs = probed;
+        }
+        await this.repository.update(item).catch(() => undefined);
+      }
+    }
   }
 
   private showNote(item: RecordingItem): void {
@@ -725,6 +767,11 @@ struct Index {
     this.segments = item.segments && item.segments.length > 0 ?
       item.segments : segmentsFromText(item.transcript, item.durationMs);
     this.audioPath = '';
+    this.playStatus = '';
+    if (this.loadedId !== item.id) {
+      this.playPositionMs = 0;
+      this.playDurationMs = item.durationMs > 0 ? item.durationMs : 0;
+    }
     this.repository!.audioPath(item.id).then((path: string) => {
       if (this.selected !== null && this.selected.id === item.id) {
         this.audioPath = path;

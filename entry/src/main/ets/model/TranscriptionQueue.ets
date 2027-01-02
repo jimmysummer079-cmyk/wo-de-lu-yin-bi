@@ -150,17 +150,26 @@ export class TranscriptionQueue {
         chunkState.segments = detailed.segments;
         chunkState.startOffsetMs = chunkOffsetMs(chunks, chunkState.index);
         chunkState.error = '';
+        task.error = '';
         await this.saveTask(task);
         this.notify(task);
       } catch (error) {
         const message = error instanceof Error ? error.message : '转写失败，可以重试。';
         const retryable = error instanceof TranscribeError ? error.retryable : true;
+        const statusCode = error instanceof TranscribeError ? error.statusCode : 0;
+        const retryAfter = error instanceof TranscribeError ? error.retryAfterMs : 0;
         chunkState.error = message;
-        if (shouldAutoRetry(chunkState.attempts, retryable)) {
+        if (shouldAutoRetry(chunkState.attempts, retryable, statusCode)) {
+          const delayMs = retryDelayMs(chunkState.attempts, statusCode, retryAfter);
           chunkState.status = CHUNK_PENDING;
+          // 等待期间把原因和倒计时写进任务状态，界面能看见不是卡死。
+          task.error = statusCode === 429 ?
+            `请求太频繁，等待 ${Math.round(delayMs / 1000)} 秒后自动重试（第 ${chunkState.attempts} 次）` :
+            `暂时失败，${Math.round(delayMs / 1000)} 秒后自动重试（第 ${chunkState.attempts} 次）`;
           await this.saveTask(task);
           this.notify(task);
-          await sleep(retryDelayMs(chunkState.attempts));
+          await sleep(delayMs);
+          task.error = '';
         } else {
           chunkState.status = CHUNK_FAILED;
           task.status = TASK_FAILED;

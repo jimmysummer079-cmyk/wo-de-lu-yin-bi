@@ -681,7 +681,12 @@ export function m4aInfo(bytes: Uint8Array): M4aInfo | null {
   for (let index = 0; index < track.sampleDurations.length; index++) {
     units += track.sampleDurations[index];
   }
-  info.durationSeconds = units / track.timescale;
+  // 样本表时长与容器 mvhd 时长取大者：HE-AAC/SBR 等编码的样本表
+  // timescale 可能与实际帧时长差一倍（真机 45 分钟录音曾被算成一半、
+  // 只切 3 片、每片实际约 900 秒），容器时长是服务端与播放器认的真值。
+  const sampleSeconds = units / track.timescale;
+  const containerSeconds = mp4DurationSeconds(bytes);
+  info.durationSeconds = containerSeconds > sampleSeconds ? containerSeconds : sampleSeconds;
   info.sampleRate = track.sampleRate;
   info.channels = track.channels;
   info.sampleCount = track.sampleSizes.length;
@@ -715,7 +720,14 @@ export function chunkM4a(bytes: Uint8Array): AudioChunk[] {
   for (let index = 0; index < track.sampleDurations.length; index++) {
     totalUnits += track.sampleDurations[index];
   }
-  const totalSeconds = totalUnits / track.timescale;
+  const sampleSeconds = totalUnits / track.timescale;
+  // 样本表时长与容器时长不一致时按容器校准每样本秒数再分组，
+  // 否则每片实际时长可能远超 500 秒上限被服务端拒（真机 3 片即此因）。
+  const containerSeconds = mp4DurationSeconds(bytes);
+  const durationScale = containerSeconds > 0 && sampleSeconds > 0 &&
+    (containerSeconds / sampleSeconds > 1.05 || containerSeconds / sampleSeconds < 0.95) ?
+    containerSeconds / sampleSeconds : 1;
+  const totalSeconds = sampleSeconds * durationScale;
   if (totalSeconds <= CHUNK_TARGET_SECONDS && bytes.byteLength <= CHUNK_TARGET_BYTES) {
     const chunk = new AudioChunk();
     chunk.index = 0;
@@ -753,7 +765,7 @@ export function chunkM4a(bytes: Uint8Array): AudioChunk[] {
     }
     const chunk = new AudioChunk();
     chunk.index = chunks.length;
-    chunk.bytes = buildM4aChunk(track, parts, partSizes, partDurations);
+    chunk.bytes = buildM4aChunk(track, parts, partSizes, partDurations, durationScale);
     chunk.durationSeconds = partSeconds;
     chunk.extension = 'm4a';
     chunks.push(chunk);
@@ -769,7 +781,7 @@ export function chunkM4a(bytes: Uint8Array): AudioChunk[] {
     if (size <= 0 || offset < 0 || offset + size > bytes.byteLength) {
       throw new Error('这段 M4A 的音频样本损坏，没法分片。可以先转成 MP3 或 AAC 再导入。');
     }
-    const seconds = track.sampleDurations[index] / track.timescale;
+    const seconds = track.sampleDurations[index] / track.timescale * durationScale;
     // 容器重封装有少量开销（样本表），大小留 1MB 边际。
     if (parts.length > 0 &&
       (partSeconds + seconds > CHUNK_TARGET_SECONDS ||
@@ -872,12 +884,12 @@ function identityMatrix(): Uint8Array {
 }
 
 function buildM4aChunk(track: M4aTrack, samples: Uint8Array[],
-  sizes: number[], durations: number[]): Uint8Array {
+  sizes: number[], durations: number[], durationScale: number = 1): Uint8Array {
   let durationUnits = 0;
   for (let index = 0; index < durations.length; index++) {
     durationUnits += durations[index];
   }
-  const durationMs = Math.round(durationUnits * 1000 / track.timescale);
+  const durationMs = Math.round(durationUnits * 1000 / track.timescale * durationScale);
   const ftyp = track.ftypBox.byteLength > 0 ? track.ftypBox :
     makeBox('ftyp', concatParts([typeBytes('M4A '), u32be(0),
       typeBytes('M4A '), typeBytes('mp42'), typeBytes('isom')]));

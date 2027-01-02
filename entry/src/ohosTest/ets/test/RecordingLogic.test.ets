@@ -4,7 +4,7 @@ import { buildSummaryRequest, normalizeNoteFields, parseNoteSummary, readSummary
 import { NoteSection, OrganizableNote, TodoItem, cleanFillers, clearFolderFromNotes, dailyReview, defaultTemplateId, filterNotes, toggleTodo } from '../../../main/ets/common/NoteOrganization';
 import { checkImport, detectAudioFormat } from '../../../main/ets/common/AudioImport';
 import { chunkAac, chunkM4a, chunkMp3, chunkWav, m4aDurationSeconds, wavDurationSeconds } from '../../../main/ets/common/AudioChunking';
-import { classifyTranscribeError, mergeSegments, mergeTranscripts, newTask, recoverTask, shouldAutoRetry } from '../../../main/ets/common/TranscriptionTask';
+import { classifyTranscribeError, mergeSegments, mergeTranscripts, newTask, recoverTask, retryDelayMs, shouldAutoRetry } from '../../../main/ets/common/TranscriptionTask';
 import { activeSegmentIndex, applyHotwords, buildChapters, editSegmentText, formatTimestamp, parseHotwords, renameSpeaker, segmentsFromText, segmentsToText } from '../../../main/ets/common/Transcript';
 import { readTranscriptResult } from '../../../main/ets/common/SummaryProtocol';
 import { buildMarkdown, buildPlainText, exportFileName, quickNoteTitle } from '../../../main/ets/common/NoteExport';
@@ -80,6 +80,15 @@ export default function recordingLogicTest() {
       const shortChunks = chunkM4a(short);
       expect(shortChunks.length).assertEqual(1);
       expect(shortChunks[0].bytes.byteLength).assertEqual(short.byteLength);
+      // 样本表时长只有容器一半（HE-AAC/SBR 真机形态）：按容器时长分组，
+      // 696 秒样本表 / 1392 秒容器须切 3 片，每片实际不超过 480 秒。
+      const sbr = syntheticM4a(30000, 100, 2);
+      expect(Math.round(m4aDurationSeconds(sbr))).assertEqual(1393);
+      const sbrChunks = chunkM4a(sbr);
+      expect(sbrChunks.length).assertEqual(3);
+      for (let index = 0; index < sbrChunks.length; index++) {
+        expect(sbrChunks[index].durationSeconds <= 480).assertTrue();
+      }
       // 长 M4A 导入放行并提示分片（此前整段送 API 被 500 秒/50MB 拒）。
       const head = new Uint8Array(64);
       head.set([0, 0, 0, 24], 0);
@@ -105,6 +114,14 @@ export default function recordingLogicTest() {
       expect(classifyTranscribeError(0, '').retryable).assertTrue();
       expect(classifyTranscribeError(401, '').retryable).assertFalse();
       expect(classifyTranscribeError(413, '').message.includes('50MB')).assertTrue();
+      // 429 限流：退避 30 秒起翻倍、尊重 Retry-After、重试次数放宽、带服务端说明。
+      expect(retryDelayMs(1, 429)).assertEqual(30000);
+      expect(retryDelayMs(2, 429)).assertEqual(60000);
+      expect(retryDelayMs(1, 429, 120000)).assertEqual(120000);
+      expect(retryDelayMs(1)).assertEqual(2000);
+      expect(shouldAutoRetry(8, true, 429)).assertTrue();
+      expect(shouldAutoRetry(9, true, 429)).assertFalse();
+      expect(classifyTranscribeError(429, 'rate limit').message.includes('rate limit')).assertTrue();
     });
 
     it('segmentsFromTextEstimatesTimeline', 0, () => {
@@ -414,7 +431,7 @@ function fullMp4Box(type: string, payload: number[]): number[] {
 }
 
 // 最小 AAC M4A：ftyp + mdat(样本) + moov(样本表)，样本内容为填充字节。
-function syntheticM4a(sampleCount: number, sampleSize: number): Uint8Array {
+function syntheticM4a(sampleCount: number, sampleSize: number, mvhdScale: number = 1): Uint8Array {
   const ftyp = mp4Box('ftyp', [77, 52, 65, 32].concat(u32beBytes(0), [77, 52, 65, 32]));
   const mdatPayload: number[] = [];
   for (let index = 0; index < sampleCount * sampleSize; index++) {
@@ -447,7 +464,7 @@ function syntheticM4a(sampleCount: number, sampleSize: number): Uint8Array {
   const mdia = mp4Box('mdia', mdhd.concat(minf));
   const trak = mp4Box('trak', mdia);
   const mvhd = fullMp4Box('mvhd', u32beBytes(0).concat(u32beBytes(0), u32beBytes(1000),
-    u32beBytes(Math.round(sampleCount * 1024 * 1000 / 44100))));
+    u32beBytes(Math.round(sampleCount * 1024 * 1000 / 44100 * mvhdScale))));
   const moov = mp4Box('moov', mvhd.concat(trak));
   return new Uint8Array(ftyp.concat(mdat, moov));
 }

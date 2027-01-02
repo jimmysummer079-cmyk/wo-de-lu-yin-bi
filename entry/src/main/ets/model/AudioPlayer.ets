@@ -2,8 +2,10 @@ import { media } from '@kit.MediaKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { clampSeek } from '../common/Playback';
 
-// 录音播放器：AVPlayer 按文件描述符播放沙箱内录音。
+// 录音播放器：AVPlayer 播放沙箱内录音。
 // 支持播放/暂停/跳转/进度回调/倍速；转写点句跳播与详情/列表播放共用。
+// 加载走 fdSrc，失败自动换 url 路径再试；prepare 带超时，
+// 避免真机上点播放无任何反应（失败原因经 onError/异常报给界面）。
 export class AudioPlayer {
   private player: media.AVPlayer | null = null;
   private file: fs.File | null = null;
@@ -11,9 +13,11 @@ export class AudioPlayer {
   private speed: number = 1;
   onPosition: ((positionMs: number) => void) | null = null;
   onEnded: (() => void) | null = null;
+  onError: ((message: string) => void) | null = null;
 
   async playFrom(path: string, positionMs: number): Promise<void> {
-    if (this.player === null || this.loadedPath !== path) {
+    if (this.player === null || this.loadedPath !== path ||
+      this.player.state === 'error' || this.player.state === 'released') {
       await this.load(path);
     }
     const player = this.player!;
@@ -21,7 +25,7 @@ export class AudioPlayer {
     if (target > 0 || player.currentTime > 0) {
       player.seek(target, media.SeekMode.SEEK_PREV_SYNC);
     }
-    await player.play();
+    await withTimeout(player.play(), 15000, '播放启动超时');
   }
 
   async pause(): Promise<void> {
@@ -39,7 +43,9 @@ export class AudioPlayer {
 
   async setSpeed(speed: number): Promise<void> {
     this.speed = speed;
-    if (this.player !== null) {
+    if (this.player !== null &&
+      (this.player.state === 'prepared' || this.player.state === 'playing' ||
+        this.player.state === 'paused' || this.player.state === 'completed')) {
       await this.player.setSpeed(speedMode(speed));
     }
   }
@@ -75,8 +81,41 @@ export class AudioPlayer {
   private async load(path: string): Promise<void> {
     await this.release();
     const stat = await fs.stat(path);
-    this.file = await fs.open(path, fs.OpenMode.READ_ONLY);
-    const player = await media.createAVPlayer();
+    if (stat.size <= 0) {
+      throw new Error('录音文件是空的');
+    }
+    let lastError: Error | null = null;
+    // 先 fdSrc（沙箱文件标准路线），失败换 url 本地路径再试一遍。
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const player = await media.createAVPlayer();
+      try {
+        this.attachListeners(player);
+        if (attempt === 0) {
+          this.file = await fs.open(path, fs.OpenMode.READ_ONLY);
+          player.fdSrc = { fd: this.file.fd, offset: 0, length: stat.size };
+        } else {
+          player.url = path;
+        }
+        await withTimeout(player.prepare(), 20000, '录音加载超时');
+        this.player = player;
+        this.loadedPath = path;
+        if (this.speed !== 1) {
+          try { await player.setSpeed(speedMode(this.speed)); } catch (e) { }
+        }
+        return;
+      } catch (error) {
+        lastError = error instanceof Error ? error : new Error('播放器加载失败');
+        await player.release().catch(() => undefined);
+        if (this.file !== null) {
+          await fs.close(this.file.fd).catch(() => undefined);
+          this.file = null;
+        }
+      }
+    }
+    throw lastError !== null ? lastError : new Error('播放器加载失败');
+  }
+
+  private attachListeners(player: media.AVPlayer): void {
     player.on('timeUpdate', (time: number) => {
       if (this.onPosition !== null) {
         this.onPosition(time);
@@ -87,14 +126,25 @@ export class AudioPlayer {
         this.onEnded();
       }
     });
-    player.fdSrc = { fd: this.file.fd, offset: 0, length: stat.size };
-    await player.prepare();
-    this.player = player;
-    this.loadedPath = path;
-    if (this.speed !== 1) {
-      try { await player.setSpeed(speedMode(this.speed)); } catch (e) { }
-    }
+    player.on('error', (err: BusinessError) => {
+      if (this.onError !== null) {
+        this.onError(`播放出错（${err.code}）：${err.message}`);
+      }
+    });
   }
+}
+
+function withTimeout(promise: Promise<void>, timeoutMs: number, message: string): Promise<void> {
+  return new Promise<void>((resolve: () => void, reject: (error: Error) => void) => {
+    const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    promise.then(() => {
+      clearTimeout(timer);
+      resolve();
+    }).catch((error: Error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
 }
 
 function speedMode(speed: number): media.PlaybackSpeed {

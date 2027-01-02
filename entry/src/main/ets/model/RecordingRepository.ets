@@ -267,6 +267,33 @@ export class RecordingRepository {
     throw new Error('没有找到录音文件');
   }
 
+  // 旧版导入的录音 durationMs 可能为 0（moov 在文件尾没读到），
+  // 打开详情时按文件真值补探一次，播放条才有总时长。
+  async probeDurationMs(id: string): Promise<number> {
+    try {
+      const path = await this.audioPath(id);
+      const stat = await fs.stat(path);
+      if (path.endsWith('.m4a')) {
+        const moov = await readMoov(path, stat.size);
+        if (moov !== null) {
+          const container = mp4DurationSeconds(moov);
+          const info = m4aInfo(moov);
+          const seconds = Math.max(container, info !== null ? info.durationSeconds : 0);
+          return seconds > 0 ? Math.round(seconds * 1000) : 0;
+        }
+        return 0;
+      }
+      if (path.endsWith('.wav')) {
+        const head = await readHead(path, 1048576);
+        const seconds = wavDurationSeconds(head);
+        return seconds > 0 ? Math.round(seconds * 1000) : 0;
+      }
+      return 0;
+    } catch (error) {
+      return 0;
+    }
+  }
+
   async describe(id: string): Promise<string> {
     const path = await this.audioPath(id);
     const stat = await fs.stat(path);

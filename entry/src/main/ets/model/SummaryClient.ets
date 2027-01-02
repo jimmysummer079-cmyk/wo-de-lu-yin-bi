@@ -10,10 +10,12 @@ import { classifyTranscribeError } from '../common/TranscriptionTask';
 export class TranscribeError extends Error {
   statusCode: number = 0;
   retryable: boolean = false;
-  constructor(message: string, statusCode: number, retryable: boolean) {
+  retryAfterMs: number = 0;
+  constructor(message: string, statusCode: number, retryable: boolean, retryAfterMs: number = 0) {
     super(message);
     this.statusCode = statusCode;
     this.retryable = retryable;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -107,7 +109,8 @@ export class SummaryClient {
       });
       if (response.responseCode < 200 || response.responseCode >= 300) {
         const classified = classifyTranscribeError(response.responseCode, apiMessage(String(response.result)));
-        throw new TranscribeError(classified.message, response.responseCode, classified.retryable);
+        throw new TranscribeError(classified.message, response.responseCode, classified.retryable,
+          retryAfterMs(response.header));
       }
       try {
         return readTranscriptResult(String(response.result));
@@ -148,6 +151,20 @@ export class SummaryClient {
       client.destroy();
     }
   }
+}
+
+// 解析 Retry-After（秒数形式）；没有或解析不了返回 0，队列走默认退避。
+function retryAfterMs(header: Object): number {
+  try {
+    const text = JSON.stringify(header);
+    const match = /retry-after[^0-9]*([0-9]+)/i.exec(text);
+    if (match !== null) {
+      return Math.min(600000, parseInt(match[1]) * 1000);
+    }
+  } catch (error) {
+    return 0;
+  }
+  return 0;
 }
 
 function apiMessage(body: string): string {
